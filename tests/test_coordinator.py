@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -22,6 +23,7 @@ from custom_components.national_grid_us.const import (
     DOMAIN,
 )
 from custom_components.national_grid_us.coordinator import (
+    _MAX_CONCURRENT_REQUESTS,
     NationalGridDataUpdateCoordinator,
 )
 
@@ -1432,3 +1434,67 @@ async def test_meters_with_same_service_point_on_different_accounts(
         assert meter_data.service_point == "200"
         assert meter_data.key == f"{acct}_200"
         assert coordinator.get_latest_ami_usage(f"{acct}_200") is not None
+
+
+async def test_refresh_requests_overlap_within_the_limit(
+    hass: HomeAssistant,
+) -> None:
+    """Test independent calls run together, never above the concurrency limit."""
+    api = _make_api()
+    in_flight = 0
+    peak = 0
+
+    def _tracked(mock: AsyncMock) -> AsyncMock:
+        result = mock.return_value
+
+        async def _call(*_args: object, **_kwargs: object) -> object:
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(0.01)
+            in_flight -= 1
+            return result
+
+        return AsyncMock(side_effect=_call)
+
+    for name in (
+        "get_billing_account",
+        "get_energy_usages",
+        "get_energy_usage_costs",
+        "get_bills",
+        "get_electric_bill_history",
+        "get_gas_bill_history",
+        "get_ami_energy_usages",
+        "get_ami_energy_usages_15min",
+        "get_interval_reads",
+        "get_linked_accounts",
+    ):
+        setattr(api, name, _tracked(getattr(api, name)))
+    coordinator = _make_coordinator(hass, api)
+
+    await coordinator._async_update_data()
+
+    assert 1 < peak <= _MAX_CONCURRENT_REQUESTS
+
+
+async def test_refresh_finishes_other_fetches_before_raising(
+    hass: HomeAssistant,
+) -> None:
+    """Test an unexpected error surfaces only after the other fetches finish."""
+    api = _make_api()
+    bills_done = False
+
+    async def _slow_bills(*_args: object, **_kwargs: object) -> object:
+        nonlocal bills_done
+        await asyncio.sleep(0.01)
+        bills_done = True
+        return _mock_bills()
+
+    api.get_energy_usages = AsyncMock(side_effect=RuntimeError("boom"))
+    api.get_bills = AsyncMock(side_effect=_slow_bills)
+    coordinator = _make_coordinator(hass, api)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await coordinator._async_update_data()
+
+    assert bills_done

@@ -58,6 +58,20 @@ if TYPE_CHECKING:  # pragma: no cover
 
     from .coordinator import NationalGridDataUpdateCoordinator
 
+# hass.data key: what each rewritten series last received, to skip identical writes
+_WRITTEN_KEY = f"{DOMAIN}_written_series"
+# How far back to look first for the last sum before an import window
+_SUM_LOOKBACK = timedelta(days=31)
+
+
+def _unchanged(hass: HomeAssistant, statistic_id: str, content: object) -> bool:
+    """Return True if this series last received the same content; else record it."""
+    written: dict[str, object] = hass.data.setdefault(_WRITTEN_KEY, {})
+    if written.get(statistic_id) == content:
+        return True
+    written[statistic_id] = content
+    return False
+
 
 def _build_statistic_metadata(
     statistic_id: str,
@@ -194,6 +208,9 @@ async def async_import_all_statistics(
     # Only force-import all hourly data on first refresh (or
     # force_full_refresh which resets to first refresh).
     force_hourly_import = data.is_first_refresh
+    if force_hourly_import:
+        # A full import rewrites every series, unchanged or not.
+        hass.data.pop(_WRITTEN_KEY, None)
     is_midnight_refresh = data.is_midnight_refresh
 
     mode = (
@@ -396,23 +413,9 @@ async def _get_last_sum_and_ts(  # noqa: PLR0913
         if earliest_ts is not None:
             # Query for statistics before the 5-day window
             earliest_dt = datetime.fromtimestamp(earliest_ts, tz=UTC)
-            stats = await get_instance(hass).async_add_executor_job(
-                partial(
-                    statistics_during_period,
-                    hass,
-                    datetime.fromtimestamp(0, tz=UTC),  # From epoch
-                    earliest_dt,  # Until start of window
-                    {statistic_id},
-                    "hour",
-                    None,
-                    {"sum"},
-                )
-            )
+            last_sum = await _last_sum_before(hass, statistic_id, earliest_dt)
 
-            if stats.get(statistic_id):
-                # Get the last (most recent) statistic before the window
-                last_stat = stats[statistic_id][-1]
-                last_sum = last_stat.get("sum") or 0.0
+            if last_sum is not None:
                 _LOGGER.info(
                     "Midnight refresh for %s: importing all %d readings "
                     "in 5-day window (continuing from sum=%.3f before %s)",
@@ -648,20 +651,6 @@ async def _import_interval_stats(  # noqa: PLR0913
         stat_name = f"{display} Electric Interval Usage"
         stat_type = "consumption"
 
-    _LOGGER.info(
-        "Interval %s: cutoff=%s (AMI last hour=%s), clearing and reimporting",
-        stat_type,
-        datetime.fromtimestamp(cutoff_ts, tz=UTC).strftime("%Y-%m-%d %H:%M UTC"),
-        datetime.fromtimestamp(ami_last_ts, tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
-        if ami_last_ts
-        else "none",
-    )
-
-    # Clear existing stats then yield to event loop before writing new ones
-    recorder = get_instance(hass)
-    recorder.async_clear_statistics([stat_id])
-    await asyncio.sleep(0)
-
     hourly_buckets = _bucket_interval_reads(
         reads,
         cutoff_ts,
@@ -676,6 +665,24 @@ async def _import_interval_stats(  # noqa: PLR0913
         hour_total = hourly_buckets[hour_start]
         running_sum += hour_total
         stats.append(StatisticData(start=hour_start, state=hour_total, sum=running_sum))
+
+    if _unchanged(hass, stat_id, [(s["start"], s["state"]) for s in stats]):
+        _LOGGER.debug("Interval %s: unchanged for %s", stat_type, service_point)
+        return
+
+    _LOGGER.info(
+        "Interval %s: cutoff=%s (AMI last hour=%s), clearing and reimporting",
+        stat_type,
+        datetime.fromtimestamp(cutoff_ts, tz=UTC).strftime("%Y-%m-%d %H:%M UTC"),
+        datetime.fromtimestamp(ami_last_ts, tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
+        if ami_last_ts
+        else "none",
+    )
+
+    # Clear existing stats then yield to event loop before writing new ones
+    recorder = get_instance(hass)
+    recorder.async_clear_statistics([stat_id])
+    await asyncio.sleep(0)
 
     if not stats:
         _LOGGER.info(
@@ -898,6 +905,9 @@ async def _import_daily_series(  # noqa: PLR0913
     days = sorted(day for day in daily if day <= today)
     if not days:
         return
+    if _unchanged(hass, statistic_id, [(day, daily[day]) for day in days]):
+        _LOGGER.debug("Daily billed stats unchanged for %s", statistic_id)
+        return
 
     first = days[0]
     window_start = datetime(first.year, first.month, first.day, tzinfo=tz)
@@ -925,18 +935,30 @@ async def _get_sum_before(
     hass: HomeAssistant, statistic_id: str, before: datetime
 ) -> float:
     """Return the cumulative sum of the last stat starting before `before`."""
-    stats = await get_instance(hass).async_add_executor_job(
-        partial(
-            statistics_during_period,
-            hass,
-            datetime.fromtimestamp(0, tz=UTC),
-            before,
-            {statistic_id},
-            "hour",
-            None,
-            {"sum"},
+    return await _last_sum_before(hass, statistic_id, before) or 0.0
+
+
+async def _last_sum_before(
+    hass: HomeAssistant, statistic_id: str, before: datetime
+) -> float | None:
+    """Return the sum of the last stat starting before `before`, or None.
+
+    Looks in the month before first and only scans back to the epoch when that
+    finds nothing, so a routine import does not read years of rows.
+    """
+    for start in (before - _SUM_LOOKBACK, datetime.fromtimestamp(0, tz=UTC)):
+        stats = await get_instance(hass).async_add_executor_job(
+            partial(
+                statistics_during_period,
+                hass,
+                start,
+                before,
+                {statistic_id},
+                "hour",
+                None,
+                {"sum"},
+            )
         )
-    )
-    if stats.get(statistic_id):
-        return stats[statistic_id][-1].get("sum") or 0.0
-    return 0.0
+        if stats.get(statistic_id):
+            return stats[statistic_id][-1].get("sum") or 0.0
+    return None

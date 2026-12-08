@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.const import UnitOfEnergy
@@ -14,7 +14,9 @@ from custom_components.national_grid_us.coordinator import (
 from custom_components.national_grid_us.statistics import (
     _bucket_interval_reads,
     _import_billed_stats,
+    _import_daily_series,
     _import_interval_stats_electric,
+    _last_sum_before,
     _parse_ami_datetime,
     async_import_all_statistics,
     async_import_meter_statistics,
@@ -1205,3 +1207,102 @@ async def test_import_billed_stats_without_data(hass) -> None:
     ) as mock_add:
         await _import_billed_stats(hass, coordinator)
     assert not mock_add.called
+
+
+# ---------------------------------------------------------------------------
+# Skipping unchanged rewrites and bounded sum lookups
+# ---------------------------------------------------------------------------
+
+
+@patch("custom_components.national_grid_us.statistics.async_add_external_statistics")
+@patch("custom_components.national_grid_us.statistics.get_instance")
+async def test_interval_stats_skip_unchanged_rewrite(
+    mock_get_instance, mock_add_stats, hass
+) -> None:
+    """Test identical interval reads are not cleared and rewritten again."""
+    recorder = mock_get_instance.return_value
+    recorder.async_add_executor_job = AsyncMock(return_value={})
+    recorder.async_clear_statistics = MagicMock()
+    reads = [{"startTime": _recent_starttime(3), "value": 0.5}]
+
+    await _import_interval_stats_electric(hass, "SP1", "acct1", reads)
+    await _import_interval_stats_electric(hass, "SP1", "acct1", reads)
+
+    assert recorder.async_clear_statistics.call_count == 1
+    assert mock_add_stats.call_count == 1
+
+    changed = [*reads, {"startTime": _recent_starttime(2), "value": 0.4}]
+    await _import_interval_stats_electric(hass, "SP1", "acct1", changed)
+
+    assert recorder.async_clear_statistics.call_count == 2
+    assert mock_add_stats.call_count == 2
+
+
+@patch("custom_components.national_grid_us.statistics.async_add_external_statistics")
+@patch("custom_components.national_grid_us.statistics.get_instance")
+async def test_first_refresh_rewrites_unchanged_series(
+    mock_get_instance, mock_add_stats, hass
+) -> None:
+    """Test a full import rewrites interval series even if they did not change."""
+    recorder = mock_get_instance.return_value
+    recorder.async_add_executor_job = AsyncMock(return_value={})
+    recorder.async_clear_statistics = MagicMock()
+    reads = [{"startTime": _recent_starttime(3), "value": 0.5}]
+    coordinator = MagicMock()
+    coordinator.data = _make_coordinator_data(
+        meters={"SP1": _make_meter_data("Electric")}, is_first_refresh=False
+    )
+    coordinator.data.interval_reads = {"SP1": reads}
+
+    await async_import_all_statistics(hass, coordinator)
+    await async_import_all_statistics(hass, coordinator)
+    assert recorder.async_clear_statistics.call_count == 1
+
+    coordinator.data.is_first_refresh = True
+    await async_import_all_statistics(hass, coordinator)
+    assert recorder.async_clear_statistics.call_count == 2
+    assert mock_add_stats.call_count == 2
+
+
+@patch("custom_components.national_grid_us.statistics.async_add_external_statistics")
+@patch("custom_components.national_grid_us.statistics.get_instance")
+async def test_billed_series_skip_unchanged_rewrite(
+    mock_get_instance, mock_add_stats, hass
+) -> None:
+    """Test an unchanged billed series skips both the sum lookup and the write."""
+    recorder = mock_get_instance.return_value
+    recorder.async_add_executor_job = AsyncMock(return_value={})
+    daily = {date(2025, 1, 1): 1.0, date(2025, 1, 2): 2.0}
+
+    await _import_daily_series(hass, "national_grid_us:x", "X", "kWh", "energy", daily)
+    queries = recorder.async_add_executor_job.await_count
+    await _import_daily_series(hass, "national_grid_us:x", "X", "kWh", "energy", daily)
+
+    assert mock_add_stats.call_count == 1
+    assert recorder.async_add_executor_job.await_count == queries
+
+
+@pytest.mark.parametrize(
+    ("results", "expected", "queries"),
+    [
+        # Found in the month before: no scan back to the epoch.
+        ([{"stat": [{"sum": 7.0}]}], 7.0, 1),
+        # Nothing in the month before: falls back to the epoch.
+        ([{}, {"stat": [{"sum": 3.0}]}], 3.0, 2),
+        # Nothing at all.
+        ([{}, {}], None, 2),
+    ],
+)
+@patch("custom_components.national_grid_us.statistics.get_instance")
+async def test_last_sum_before_looks_back_a_month_first(
+    mock_get_instance, hass, results: list, expected: float | None, queries: int
+) -> None:
+    """Test the sum lookup only scans all history when the last month is empty."""
+    executor = AsyncMock(side_effect=results)
+    mock_get_instance.return_value.async_add_executor_job = executor
+    before = datetime(2025, 6, 1, tzinfo=UTC)
+
+    assert await _last_sum_before(hass, "stat", before) == expected
+    assert executor.await_count == queries
+    first_start = executor.await_args_list[0].args[0].args[1]
+    assert first_start == before - timedelta(days=31)

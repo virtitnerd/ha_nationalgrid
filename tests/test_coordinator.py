@@ -73,6 +73,8 @@ def _make_coordinator(
 def _make_api() -> AsyncMock:
     """Create a mock py_nationalgrid client."""
     api = AsyncMock()
+    api.export_auth_state = MagicMock(return_value={"version": 1})
+    api.restore_auth_state = AsyncMock(return_value=False)
     api.get_billing_account = AsyncMock(return_value=_mock_billing_account())
     api.get_energy_usages = AsyncMock(return_value=_mock_usages())
     api.get_energy_usage_costs = AsyncMock(return_value=_mock_costs())
@@ -1720,3 +1722,135 @@ async def test_billing_cache_current_rejects_bad_cache(
     coordinator._stored = stored
 
     assert coordinator._billing_cache_current() is False
+
+
+# ---------------------------------------------------------------------------
+# Saved sign-in tests
+# ---------------------------------------------------------------------------
+
+_SIGN_IN = {"version": 1, "access_token": "token", "expires_at": 1.0}
+
+
+def _auth_store_with(data: dict | None) -> MagicMock:
+    """Return a sign-in store mock that loads the given data."""
+    store = MagicMock()
+    store.async_load = AsyncMock(return_value=data)
+    store.async_remove = AsyncMock()
+    return store
+
+
+async def _setup_with_sign_in(
+    hass: HomeAssistant, api: AsyncMock, saved: dict | None
+) -> tuple[NationalGridDataUpdateCoordinator, MagicMock]:
+    """Run _async_setup with the given saved sign-in."""
+    coordinator = _make_coordinator(hass, api)
+    coordinator.config_entry.data = {
+        CONF_SELECTED_ACCOUNTS: [MOCK_ACCOUNT_ID],
+        "username": "test@example.com",
+    }
+    auth = _auth_store_with(saved)
+    with (
+        patch(
+            "custom_components.national_grid_us.coordinator.Store",
+            return_value=_store_with({}),
+        ),
+        patch(
+            "custom_components.national_grid_us.coordinator.auth_store",
+            return_value=auth,
+        ),
+    ):
+        await coordinator._async_setup()
+    return coordinator, auth
+
+
+async def test_saved_sign_in_is_restored_for_same_username(
+    hass: HomeAssistant,
+) -> None:
+    """Test the saved sign-in is handed to the client before the first refresh."""
+    api = _make_api()
+    api.restore_auth_state = AsyncMock(return_value=True)
+
+    coordinator, _ = await _setup_with_sign_in(
+        hass, api, {"username": "test@example.com", "state": _SIGN_IN}
+    )
+
+    api.restore_auth_state.assert_awaited_once_with(_SIGN_IN)
+    assert coordinator._saved_auth_state == _SIGN_IN
+
+
+@pytest.mark.parametrize(
+    "saved",
+    [
+        None,
+        {"username": "someone@else.com", "state": _SIGN_IN},
+        {"username": "test@example.com", "state": "nope"},
+    ],
+)
+async def test_saved_sign_in_is_ignored_when_not_usable(
+    hass: HomeAssistant, saved: dict | None
+) -> None:
+    """Test a missing, foreign or malformed sign-in is never restored."""
+    api = _make_api()
+
+    await _setup_with_sign_in(hass, api, saved)
+
+    api.restore_auth_state.assert_not_awaited()
+
+
+async def test_refresh_saves_a_changed_sign_in(hass: HomeAssistant) -> None:
+    """Test a refresh saves the sign-in once, and again only when it changes."""
+    api = _make_api()
+    api.export_auth_state = MagicMock(return_value=_SIGN_IN)
+    coordinator, auth = await _setup_with_sign_in(hass, api, None)
+    coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
+
+    await coordinator._async_update_data()
+    await coordinator._async_update_data()
+
+    auth.async_delay_save.assert_called_once()
+    assert auth.async_delay_save.call_args.args[0]() == {
+        "username": "test@example.com",
+        "state": _SIGN_IN,
+    }
+
+    api.export_auth_state.return_value = {**_SIGN_IN, "access_token": "new"}
+    await coordinator._async_update_data()
+    assert auth.async_delay_save.call_count == 2
+
+
+async def test_refresh_does_not_save_without_a_token(hass: HomeAssistant) -> None:
+    """Test nothing is saved while the client holds no token."""
+    api = _make_api()
+    coordinator, auth = await _setup_with_sign_in(hass, api, None)
+    coordinator._startup_refresh = False
+
+    await coordinator._async_update_data()
+
+    auth.async_delay_save.assert_not_called()
+
+
+async def test_rejected_credentials_forget_the_sign_in(hass: HomeAssistant) -> None:
+    """Test an auth failure deletes the saved sign-in."""
+    api = _make_api()
+    api.get_billing_account = AsyncMock(side_effect=InvalidAuthError("Bad creds"))
+    coordinator, auth = await _setup_with_sign_in(hass, api, None)
+    coordinator._startup_refresh = False
+
+    with pytest.raises(ConfigEntryAuthFailed):
+        await coordinator._async_update_data()
+    await hass.async_block_till_done()
+
+    auth.async_remove.assert_awaited_once()
+    assert coordinator._saved_auth_state is None
+
+
+async def test_sign_in_helpers_without_setup(hass: HomeAssistant) -> None:
+    """Test saving and forgetting do nothing before the store exists."""
+    api = _make_api()
+    coordinator = _make_coordinator(hass, api)
+
+    coordinator._save_sign_in()
+    coordinator._forget_sign_in()
+
+    api.export_auth_state.assert_not_called()

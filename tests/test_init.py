@@ -58,6 +58,8 @@ def config_entry(hass: HomeAssistant):
 def _make_api_mock() -> AsyncMock:
     """Create a mock aionatgrid client."""
     api = AsyncMock()
+    api.export_auth_state = MagicMock(return_value={"version": 1})
+    api.restore_auth_state = AsyncMock(return_value=False)
     api.get_billing_account = AsyncMock(return_value=_mock_billing_account())
     api.get_energy_usages = AsyncMock(return_value=_mock_usages())
     api.get_energy_usage_costs = AsyncMock(return_value=_mock_costs())
@@ -658,3 +660,33 @@ async def test_restart_with_current_cache_skips_catch_up(
     assert config_entry.state is ConfigEntryState.LOADED
     api.get_energy_usages.assert_not_called()
     assert config_entry.runtime_data.data.usages == {MOCK_ACCOUNT_ID: _mock_usages()}
+
+
+async def test_remove_entry_deletes_saved_sign_in_and_cache(
+    hass: HomeAssistant, config_entry, hass_storage: dict
+) -> None:
+    """Test removing an entry deletes its sign-in and cache stores."""
+    auth_key = f"{DOMAIN}.{config_entry.entry_id}.auth"
+    data_key = f"{DOMAIN}.{config_entry.entry_id}"
+    hass_storage[auth_key] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": auth_key,
+        "data": {"username": MOCK_USERNAME, "state": {}},
+    }
+    hass_storage[data_key] = _store_entry(
+        config_entry.entry_id, {"initial_import_done": True}
+    )
+
+    with (
+        patch(PATCH_CLIENT, return_value=_make_api_mock()),
+        patch(PATCH_SESSION),
+        patch(PATCH_STATISTICS, new_callable=AsyncMock),
+    ):
+        await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        await hass.config_entries.async_remove(config_entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert auth_key not in hass_storage
+    assert data_key not in hass_storage

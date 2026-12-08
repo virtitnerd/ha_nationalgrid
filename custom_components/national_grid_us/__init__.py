@@ -62,15 +62,25 @@ async def async_migrate_entry(
     config_entry: NationalGridConfigEntry,
 ) -> bool:
     """Migrate config entry to a newer version."""
-    _LOGGER.debug("Migrating config entry from version %s", config_entry.version)
+    _LOGGER.debug(
+        "Migrating config entry from version %s.%s",
+        config_entry.version,
+        config_entry.minor_version,
+    )
 
-    if config_entry.version == 1:
-        hass.config_entries.async_update_entry(config_entry, version=2)
-        _LOGGER.info("Migrated National Grid US config entry to version 2")
-        return True
+    if config_entry.version > 2:  # noqa: PLR2004
+        _LOGGER.error("Unknown config entry version: %s", config_entry.version)
+        return False
 
-    _LOGGER.error("Unknown config entry version: %s", config_entry.version)
-    return False
+    if config_entry.version == 1 or config_entry.minor_version < 2:  # noqa: PLR2004
+        # One-time statistics fixes, run when upgrading from an older release:
+        # the national_grid rename and the CCF to therm relabel.
+        await _async_migrate_statistics_v1_to_v2(hass)
+        await _async_migrate_gas_ccf_to_therm(hass)
+        hass.config_entries.async_update_entry(config_entry, version=2, minor_version=2)
+        _LOGGER.info("Migrated National Grid US config entry to version 2.2")
+
+    return True
 
 
 async def _async_migrate_statistics_v1_to_v2(hass: HomeAssistant) -> None:
@@ -226,14 +236,6 @@ async def async_setup_entry(
     entry.runtime_data = coordinator
 
     await coordinator.async_config_entry_first_refresh()
-
-    # Rename any statistics left over from the old `national_grid` domain.
-    # This is idempotent — zero rows affected after the first run.
-    await _async_migrate_statistics_v1_to_v2(hass)
-
-    # Relabel gas statistics still marked CCF as therms (history is kept).
-    # This is idempotent — zero rows affected after the first run.
-    await _async_migrate_gas_ccf_to_therm(hass)
 
     # Run the initial statistics import in the background so setup returns
     # immediately after the coordinator data is fetched.  Writing potentially

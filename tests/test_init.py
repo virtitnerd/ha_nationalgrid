@@ -382,10 +382,21 @@ async def test_async_migrate_entry_v1_to_v2(hass: HomeAssistant) -> None:
     )
     entry.add_to_hass(hass)
 
-    result = await async_migrate_entry(hass, entry)
+    with (
+        patch(
+            "custom_components.national_grid_us._async_migrate_statistics_v1_to_v2"
+        ) as mock_rename,
+        patch(
+            "custom_components.national_grid_us._async_migrate_gas_ccf_to_therm"
+        ) as mock_relabel,
+    ):
+        result = await async_migrate_entry(hass, entry)
 
     assert result is True
     assert entry.version == 2
+    assert entry.minor_version == 2
+    mock_rename.assert_awaited_once_with(hass)
+    mock_relabel.assert_awaited_once_with(hass)
 
 
 async def test_async_migrate_entry_unknown_version(hass: HomeAssistant) -> None:
@@ -436,15 +447,15 @@ async def test_setup_entry_db_error(hass: HomeAssistant) -> None:
 
 
 async def test_setup_entry_runs_statistics_rename(hass: HomeAssistant) -> None:
-    """Test async_setup_entry runs the statistics migrations on startup.
+    """Test upgrading a 2.1 entry runs the statistics migrations once.
 
     Covers both the old national_grid -> national_grid_us rename (3 DELETEs +
     1 UPDATE) and the gas CCF -> therm relabel (1 SELECT of stale ids, then
     the recorder's metadata update), for 5 execute calls across the two
     migrations' own sessions.
     """
-    # Use version=2 so async_migrate_entry is NOT triggered; only
-    # async_setup_entry's two migrations run.
+    # A 2.1 entry (minor version defaults to 1) is migrated to 2.2, which runs
+    # both migrations.
     entry = MockConfigEntry(
         domain=DOMAIN,
         title=MOCK_USERNAME,
@@ -487,6 +498,7 @@ async def test_setup_entry_runs_statistics_rename(hass: HomeAssistant) -> None:
         await hass.async_block_till_done()
 
     assert entry.state is ConfigEntryState.LOADED
+    assert entry.minor_version == 2
     # v1->v2 rename: 3 DELETEs + 1 UPDATE. Gas CCF->therm cleanup: 1 SELECT.
     assert session.execute.call_count == 5
     assert session.commit.call_count == 1
@@ -498,6 +510,36 @@ async def test_setup_entry_runs_statistics_rename(hass: HomeAssistant) -> None:
         new_unit_class="energy",
         new_unit_of_measurement="thm",
     )
+
+
+async def test_setup_entry_skips_migrations_when_current(hass: HomeAssistant) -> None:
+    """Test a 2.2 entry starts without running the statistics migrations."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title=MOCK_USERNAME,
+        version=2,
+        minor_version=2,
+        data={
+            CONF_USERNAME: MOCK_USERNAME,
+            CONF_PASSWORD: MOCK_PASSWORD,
+            CONF_SELECTED_ACCOUNTS: [MOCK_ACCOUNT_ID],
+        },
+    )
+    entry.add_to_hass(hass)
+
+    with (
+        patch(PATCH_CLIENT, return_value=_make_api_mock()),
+        patch(PATCH_SESSION),
+        patch(PATCH_STATISTICS, new_callable=AsyncMock),
+        patch(
+            "custom_components.national_grid_us.recorder_get_instance"
+        ) as mock_get_instance,
+    ):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    mock_get_instance.assert_not_called()
 
 
 async def test_warn_if_old_component_present(

@@ -24,6 +24,7 @@ class NationalGridFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
     """Config flow for national_grid."""
 
     VERSION = 2
+    MINOR_VERSION = 2
 
     def __init__(self) -> None:
         """Initialize the config flow."""

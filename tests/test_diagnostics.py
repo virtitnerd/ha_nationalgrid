@@ -23,6 +23,8 @@ from .conftest import (
     _mock_billing_account,
     _mock_bills,
     _mock_costs,
+    _mock_electric_bill_history,
+    _mock_gas_bill_history,
     _mock_interval_reads,
     _mock_usages,
 )
@@ -60,6 +62,10 @@ def _make_api_mock() -> AsyncMock:
     api.get_interval_reads = AsyncMock(return_value=_mock_interval_reads())
     api.get_linked_accounts = AsyncMock(return_value=_mock_account_links())
     api.get_bills = AsyncMock(return_value=_mock_bills())
+    api.get_electric_bill_history = AsyncMock(
+        return_value=_mock_electric_bill_history()
+    )
+    api.get_gas_bill_history = AsyncMock(return_value=_mock_gas_bill_history())
     return api
 
 

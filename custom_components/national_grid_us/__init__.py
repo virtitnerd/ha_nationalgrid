@@ -30,7 +30,7 @@ from homeassistant.util.unit_conversion import EnergyConverter
 from sqlalchemy import text as sa_text
 
 from .const import _LOGGER, DOMAIN
-from .coordinator import NationalGridDataUpdateCoordinator
+from .coordinator import DAILY_REFRESH_MINUTE, NationalGridDataUpdateCoordinator
 from .statistics import async_import_all_statistics
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -266,6 +266,16 @@ async def async_setup_entry(
 
     entry.async_on_unload(coordinator.async_add_listener(_on_update))
 
+    # The startup refresh reused cached billing data; if that cache missed a
+    # daily refresh, catch up without holding up setup.
+    if coordinator.needs_full_refresh:
+        coordinator.needs_full_refresh = False
+        entry.async_create_background_task(
+            hass,
+            coordinator.async_refresh_full_with_clear(),
+            f"{DOMAIN} catch-up refresh",
+        )
+
     # Schedule updates at the 18th minute of every hour
     # - At 00:18 (midnight): Full refresh to sync with new Hourly data
     # - All other hours: Interval-only refresh (just interval reads)
@@ -291,7 +301,7 @@ async def async_setup_entry(
     cancel_scheduled = async_track_time_change(
         hass,
         _scheduled_refresh,
-        minute=18,
+        minute=DAILY_REFRESH_MINUTE,
         second=0,
     )
     entry.async_on_unload(cancel_scheduled)

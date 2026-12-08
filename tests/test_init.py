@@ -9,6 +9,7 @@ import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
 from py_nationalgrid.exceptions import InvalidAuthError
 from pytest_homeassistant.common import MockConfigEntry
 
@@ -23,6 +24,8 @@ from .conftest import (
     _mock_billing_account,
     _mock_bills,
     _mock_costs,
+    _mock_electric_bill_history,
+    _mock_gas_bill_history,
     _mock_interval_reads,
     _mock_usages,
 )
@@ -63,6 +66,10 @@ def _make_api_mock() -> AsyncMock:
     api.get_interval_reads = AsyncMock(return_value=_mock_interval_reads())
     api.get_linked_accounts = AsyncMock(return_value=_mock_account_links())
     api.get_bills = AsyncMock(return_value=_mock_bills())
+    api.get_electric_bill_history = AsyncMock(
+        return_value=_mock_electric_bill_history()
+    )
+    api.get_gas_bill_history = AsyncMock(return_value=_mock_gas_bill_history())
     return api
 
 
@@ -589,3 +596,65 @@ async def test_no_warn_without_old_component(
         await hass.async_block_till_done()
 
     mock_pn.assert_not_called()
+
+
+def _store_entry(entry_id: str, data: dict) -> dict:
+    """Return the on-disk form of the coordinator's store."""
+    return {
+        "version": 1,
+        "minor_version": 1,
+        "key": f"{DOMAIN}.{entry_id}",
+        "data": data,
+    }
+
+
+async def test_restart_without_cache_catches_up_in_background(
+    hass: HomeAssistant, config_entry, hass_storage: dict
+) -> None:
+    """Test setup skips the billing fetch, which then runs in the background."""
+    hass_storage[f"{DOMAIN}.{config_entry.entry_id}"] = _store_entry(
+        config_entry.entry_id, {"initial_import_done": True}
+    )
+    api = _make_api_mock()
+
+    with (
+        patch(PATCH_CLIENT, return_value=api),
+        patch(PATCH_SESSION),
+        patch(PATCH_STATISTICS, new_callable=AsyncMock),
+    ):
+        await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert config_entry.state is ConfigEntryState.LOADED
+    # Only the background catch-up refresh fetched billing data.
+    api.get_energy_usages.assert_called_once()
+    assert config_entry.runtime_data.data.usages
+
+
+async def test_restart_with_current_cache_skips_catch_up(
+    hass: HomeAssistant, config_entry, hass_storage: dict
+) -> None:
+    """Test a restart with a current cache makes no billing calls at all."""
+    hass_storage[f"{DOMAIN}.{config_entry.entry_id}"] = _store_entry(
+        config_entry.entry_id,
+        {
+            "initial_import_done": True,
+            "billing_cache": {
+                "fetched_at": dt_util.utcnow().isoformat(),
+                "usages": {MOCK_ACCOUNT_ID: _mock_usages()},
+            },
+        },
+    )
+    api = _make_api_mock()
+
+    with (
+        patch(PATCH_CLIENT, return_value=api),
+        patch(PATCH_SESSION),
+        patch(PATCH_STATISTICS, new_callable=AsyncMock),
+    ):
+        await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert config_entry.state is ConfigEntryState.LOADED
+    api.get_energy_usages.assert_not_called()
+    assert config_entry.runtime_data.data.usages == {MOCK_ACCOUNT_ID: _mock_usages()}

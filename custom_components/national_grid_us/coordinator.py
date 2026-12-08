@@ -6,12 +6,13 @@ import asyncio
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 from py_nationalgrid import NationalGridClient, NationalGridConfig, create_cookie_jar
 from py_nationalgrid.exceptions import (
     CannotConnectError,
@@ -48,6 +49,14 @@ _DATETIME_LOG_LEN = 16
 # even if AMI hasn't published in longer than this (safety bound on payload
 # size / request duration).
 _MAX_INTERVAL_LOOKBACK_DAYS = 7
+
+# Minute of each hour the scheduled refresh runs; 00:18 is the daily full one.
+DAILY_REFRESH_MINUTE = 18
+
+# Store key of the billing data saved by the last full refresh, and how long
+# to wait before writing it, so several changes collapse into one write.
+_BILLING_CACHE_KEY = "billing_cache"
+_STORE_SAVE_DELAY = 10
 
 # Requests in flight at once during a refresh. The independent calls of a
 # refresh run concurrently to keep startup short; this keeps the burst polite.
@@ -150,20 +159,53 @@ class NationalGridDataUpdateCoordinator(
         self._is_midnight_refresh = False  # When True, force full hourly import
         self._pending_full_refresh = False  # Retry flag for failed full refreshes
         self._store: Store | None = None  # Initialised in _async_setup()
+        self._stored: dict[str, Any] = {}  # Mirror of what the store holds
         self._request_slots = asyncio.Semaphore(_MAX_CONCURRENT_REQUESTS)
+        # The first refresh after setup reuses cached billing data (see _async_setup)
+        self._startup_refresh = True
+        # Set when that startup refresh found no current cache; setup then starts
+        # a full refresh in the background
+        self.needs_full_refresh = False
 
     async def _async_setup(self) -> None:
         """Load persisted state and configure initial refresh mode.
 
         Called automatically by HA before the first data fetch.
         Reads from HA storage so that a completed initial import is not
-        re-run on every Home Assistant restart.
+        re-run on every Home Assistant restart, and so the first refresh can
+        reuse the billing data saved by the last full refresh.
         """
         self._store = Store(self.hass, 1, f"{DOMAIN}.{self.config_entry.entry_id}")
-        stored: dict = await self._store.async_load() or {}
-        if stored.get("initial_import_done", False):
+        self._stored = await self._store.async_load() or {}
+        if self._stored.get("initial_import_done", False):
             self._is_first_refresh = False
             _LOGGER.debug("Skipping full first-refresh — initial import already done")
+
+    def _billing_cache_current(self) -> bool:
+        """Return whether the cached billing data is from the latest daily refresh."""
+        cache = self._stored.get(_BILLING_CACHE_KEY)
+        if not isinstance(cache, dict):
+            return False
+        fetched_at = dt_util.parse_datetime(str(cache.get("fetched_at", "")))
+        if fetched_at is None:
+            return False
+        now = dt_util.now()
+        last_slot = now.replace(
+            hour=0, minute=DAILY_REFRESH_MINUTE, second=0, microsecond=0
+        )
+        if now < last_slot:
+            last_slot -= timedelta(days=1)
+        return fetched_at >= last_slot
+
+    def _save_billing_cache(self, billing: dict[str, dict[str, Any]]) -> None:
+        """Save the billing data of a full refresh for the next startup."""
+        if self._store is None:
+            return
+        self._stored[_BILLING_CACHE_KEY] = {
+            "fetched_at": dt_util.utcnow().isoformat(),
+            **billing,
+        }
+        self._store.async_delay_save(lambda: self._stored, _STORE_SAVE_DELAY)
 
     async def async_refresh_interval_only(self) -> None:
         """Refresh only interval data (skip AMI data)."""
@@ -200,9 +242,21 @@ class NationalGridDataUpdateCoordinator(
 
     async def _async_update_data(self) -> NationalGridCoordinatorData:
         """Update data via library."""
+        # After a restart, fetch only what entities need and reuse the cached
+        # billing data; a missed daily refresh is caught up in the background.
+        startup = (
+            self._startup_refresh
+            and not self._is_first_refresh
+            and not self._interval_only_mode
+            and not self._is_midnight_refresh
+        )
+        self._startup_refresh = False
+        if startup:
+            self.needs_full_refresh = not self._billing_cache_current()
+            self._interval_only_mode = True
         mode = "interval-only" if self._interval_only_mode else "full"
         try:
-            data = await self._fetch_all_data()
+            data = await self._fetch_all_data(startup=startup)
         except InvalidAuthError as exception:
             _LOGGER.error(
                 "Authentication failed during %s refresh: %s", mode, exception
@@ -218,13 +272,18 @@ class NationalGridDataUpdateCoordinator(
                 _LOGGER.warning("National Grid service unavailable: %s", exception)
             self._previous_update_success = False
             raise UpdateFailed(exception) from exception
+        finally:
+            if startup:
+                self._interval_only_mode = False
 
         if not self._previous_update_success:
             _LOGGER.info("National Grid service recovered")
         self._previous_update_success = True
         return data
 
-    async def _fetch_all_data(self) -> NationalGridCoordinatorData:  # noqa: PLR0912
+    async def _fetch_all_data(  # noqa: PLR0912, PLR0915
+        self, *, startup: bool = False
+    ) -> NationalGridCoordinatorData:
         """Fetch all data from the API."""
         selected_accounts: list[str] = self.config_entry.data.get(
             CONF_SELECTED_ACCOUNTS, []
@@ -247,16 +306,31 @@ class NationalGridDataUpdateCoordinator(
         # Seed each accumulator dict from previous data to preserve stale data
         # on per-account errors.  Build NationalGridCoordinatorData at the end.
         prev = self.data
+        # A startup refresh skips the billing calls, so seed them from the cache.
+        cache: dict[str, Any] = (
+            self._stored.get(_BILLING_CACHE_KEY) or {} if startup and not prev else {}
+        )
+        if cache:
+            _LOGGER.info(
+                "Startup refresh - reusing billing data saved at %s",
+                cache.get("fetched_at"),
+            )
+
+        def _seed(name: str) -> dict:
+            if prev:
+                return dict(getattr(prev, name))
+            return dict(cache.get(name) or {})
+
         accounts = dict(prev.accounts) if prev else {}
         ami_usages = dict(prev.ami_usages) if prev else {}
-        bills = dict(prev.bills) if prev else {}
-        costs = dict(prev.costs) if prev else {}
-        electric_bill_history = dict(prev.electric_bill_history) if prev else {}
-        gas_bill_history = dict(prev.gas_bill_history) if prev else {}
+        bills = _seed("bills")
+        costs = _seed("costs")
+        electric_bill_history = _seed("electric_bill_history")
+        gas_bill_history = _seed("gas_bill_history")
         interval_reads = dict(prev.interval_reads) if prev else {}
         meters = dict(prev.meters) if prev else {}
-        reading_dates = dict(prev.reading_dates) if prev else {}
-        usages = dict(prev.usages) if prev else {}
+        reading_dates = _seed("reading_dates")
+        usages = _seed("usages")
 
         # Calculate from_month for usage query.
         # On first refresh: get up to 465 days of history
@@ -331,6 +405,16 @@ class NationalGridDataUpdateCoordinator(
                 ami_count,
                 interval_count,
             )
+            self._save_billing_cache(
+                {
+                    "bills": bills,
+                    "costs": costs,
+                    "electric_bill_history": electric_bill_history,
+                    "gas_bill_history": gas_bill_history,
+                    "reading_dates": reading_dates,
+                    "usages": usages,
+                }
+            )
 
         # After first successful refresh, mark as complete and persist so
         # subsequent HA restarts skip the slow epoch→today AMI fetch.
@@ -339,7 +423,8 @@ class NationalGridDataUpdateCoordinator(
             self._is_first_refresh = False
             _LOGGER.info("First refresh complete - switching to incremental updates")
             if self._store is not None:
-                await self._store.async_save({"initial_import_done": True})
+                self._stored["initial_import_done"] = True
+                self._store.async_delay_save(lambda: self._stored, _STORE_SAVE_DELAY)
 
         return NationalGridCoordinatorData(
             accounts=accounts,
@@ -1107,9 +1192,8 @@ class NationalGridDataUpdateCoordinator(
         )
         self._is_first_refresh = True
         if self._store is not None:
-            self.hass.async_create_task(
-                self._store.async_save({"initial_import_done": False})
-            )
+            self._stored["initial_import_done"] = False
+            self._store.async_delay_save(lambda: self._stored, _STORE_SAVE_DELAY)
 
     async def async_force_refresh_meter(self, key: str) -> None:
         """Fetch full AMI history for one meter and re-import its statistics.

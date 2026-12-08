@@ -161,6 +161,7 @@ class NationalGridDataUpdateCoordinator(
         self._store: Store | None = None  # Initialised in _async_setup()
         self._stored: dict[str, Any] = {}  # Mirror of what the store holds
         self._request_slots = asyncio.Semaphore(_MAX_CONCURRENT_REQUESTS)
+        self.import_lock = asyncio.Lock()  # One statistics import at a time
         # The first refresh after setup reuses cached billing data (see _async_setup)
         self._startup_refresh = True
         # Set when that startup refresh found no current cache; setup then starts
@@ -1233,4 +1234,7 @@ class NationalGridDataUpdateCoordinator(
         # at module level; statistics.py imports coordinator only under TYPE_CHECKING)
         from .statistics import async_import_meter_statistics  # noqa: PLC0415
 
-        await async_import_meter_statistics(self.hass, self, key, force_import_all=True)
+        async with self.import_lock:
+            await async_import_meter_statistics(
+                self.hass, self, key, force_import_all=True
+            )

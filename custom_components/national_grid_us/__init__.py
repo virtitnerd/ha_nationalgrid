@@ -237,11 +237,19 @@ async def async_setup_entry(
 
     await coordinator.async_config_entry_first_refresh()
 
-    # Run the initial statistics import in the background so setup returns
-    # immediately after the coordinator data is fetched.  Writing potentially
-    # years of 15-min AMI data to the recorder can take tens of seconds and
-    # would otherwise block the config-flow UI until it finishes.
-    hass.async_create_task(async_import_all_statistics(hass, coordinator))
+    # Statistics imports run as background tasks: writing years of 15-min AMI
+    # data can take tens of seconds, and neither setup nor Home Assistant's
+    # startup should wait for it. The lock keeps imports from interleaving.
+    async def _async_import_statistics() -> None:
+        async with coordinator.import_lock:
+            await async_import_all_statistics(hass, coordinator)
+
+    def _start_import() -> None:
+        coordinator.import_task = entry.async_create_background_task(
+            hass, _async_import_statistics(), f"{DOMAIN} statistics import"
+        )
+
+    _start_import()
 
     # Pre-register Account devices so via_device_id links resolve correctly when
     # Meter entities from other platforms (binary_sensor, button) are registered.
@@ -259,12 +267,7 @@ async def async_setup_entry(
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     # Re-import statistics on each coordinator update.
-    def _on_update() -> None:
-        coordinator.import_task = hass.async_create_task(
-            async_import_all_statistics(hass, coordinator)
-        )
-
-    entry.async_on_unload(coordinator.async_add_listener(_on_update))
+    entry.async_on_unload(coordinator.async_add_listener(_start_import))
 
     # The startup refresh reused cached billing data; if that cache missed a
     # daily refresh, catch up without holding up setup.

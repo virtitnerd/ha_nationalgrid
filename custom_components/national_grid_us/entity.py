@@ -97,7 +97,11 @@ class NationalGridEntity(CoordinatorEntity[NationalGridDataUpdateCoordinator]):
             if len(parts) >= 2:  # noqa: PLR2004
                 suggested_area = parts[0].strip().title()
 
-        device_info = DeviceInfo(
+        # DeviceInfo is a dataclass on HA 2026.12+, so set every field at construction.
+        via: dict[str, str] = {}
+        if (account_device_id := self._account_device_id(account_id)) is not None:
+            via["via_device_id"] = account_device_id
+        return DeviceInfo(
             identifiers={(DOMAIN, f"{account_id}_{self._service_point_number}")},
             serial_number=meter_number,
             name=name,
@@ -105,12 +109,11 @@ class NationalGridEntity(CoordinatorEntity[NationalGridDataUpdateCoordinator]):
             model=model,
             configuration_url=config_url,
             suggested_area=suggested_area,
+            **via,
         )
-        self._link_account_device(device_info, account_id)
-        return device_info
 
-    def _link_account_device(self, device_info: DeviceInfo, account_id: str) -> None:
-        """Link the meter device to its account device by registry id.
+    def _account_device_id(self, account_id: str) -> str | None:
+        """Return the registry id of the account device this meter links to.
 
         The account device is pre-registered in ``async_setup_entry`` before the
         platforms load, so its registry id is available here. Without it the meter
@@ -118,12 +121,11 @@ class NationalGridEntity(CoordinatorEntity[NationalGridDataUpdateCoordinator]):
         """
         hass = getattr(self.coordinator, "hass", None)
         if not isinstance(hass, HomeAssistant):
-            return
+            return None
         account_device = dr.async_get(hass).async_get_device_by_identifier(
             (DOMAIN, account_id), self.coordinator.config_entry.entry_id
         )
-        if account_device is not None:
-            device_info["via_device_id"] = account_device.id
+        return account_device.id if account_device is not None else None
 
     @property
     def account_id(self) -> str | None:

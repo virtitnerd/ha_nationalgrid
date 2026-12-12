@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import MagicMock
 
 from homeassistant.core import HomeAssistant
@@ -14,6 +15,11 @@ from custom_components.national_grid_us.entity import (
     NationalGridAccountEntity,
     NationalGridEntity,
 )
+
+
+def _info(device_info: Any) -> dict[str, Any]:
+    """Return the set fields as a dict (DeviceInfo is a dataclass on HA 2026.12+)."""
+    return device_info.as_dict() if hasattr(device_info, "as_dict") else device_info
 
 
 def _make_coordinator(meter_data: MeterData | None = None) -> MagicMock:
@@ -43,7 +49,7 @@ def test_entity_device_info_with_meter_data() -> None:
     meter_data = _make_meter_data()
     coordinator = _make_coordinator(meter_data)
     entity = NationalGridEntity(coordinator, "SP1")
-    device_info = entity._attr_device_info
+    device_info = _info(entity._attr_device_info)
     assert device_info is not None
     assert ("national_grid_us", "acct1_SP1") in device_info["identifiers"]
     assert device_info["serial_number"] == "MTR001"
@@ -54,7 +60,7 @@ def test_entity_device_info_without_meter_data() -> None:
     """Test device info fallback when meter data is None."""
     coordinator = _make_coordinator(None)
     entity = NationalGridEntity(coordinator, "SP1")
-    device_info = entity._attr_device_info
+    device_info = _info(entity._attr_device_info)
     assert device_info is not None
     assert ("national_grid_us", "SP1") in device_info["identifiers"]
     assert device_info["serial_number"] == "SP1"
@@ -122,7 +128,7 @@ def test_entity_device_info_smart_meter_not_ami() -> None:
     )
     coordinator = _make_coordinator(meter_data)
     entity = NationalGridEntity(coordinator, "SP1")
-    device_info = entity._attr_device_info
+    device_info = _info(entity._attr_device_info)
     assert "Smart Meter" in device_info["model"]
     assert "AMI" not in device_info["model"]
 
@@ -145,7 +151,7 @@ async def test_entity_device_info_via_device_id(hass: HomeAssistant) -> None:
     coordinator.hass = hass
     coordinator.config_entry.entry_id = account_device.config_entry_id
     entity = NationalGridEntity(coordinator, "SP1")
-    device_info = entity._attr_device_info
+    device_info = _info(entity._attr_device_info)
     assert device_info.get("via_device_id") == account_device.id
     assert "via_device" not in device_info
 
@@ -157,7 +163,7 @@ async def test_entity_device_info_via_device_when_account_unregistered(
     coordinator = _make_coordinator(_make_meter_data())
     coordinator.hass = hass
     entity = NationalGridEntity(coordinator, "SP1")
-    device_info = entity._attr_device_info
+    device_info = _info(entity._attr_device_info)
     assert "via_device" not in device_info
     assert "via_device_id" not in device_info
 
@@ -166,7 +172,7 @@ def test_entity_device_info_via_device_without_hass() -> None:
     """Test the meter is left unlinked when the coordinator has no hass."""
     coordinator = _make_coordinator(_make_meter_data())
     entity = NationalGridEntity(coordinator, "SP1")
-    device_info = entity._attr_device_info
+    device_info = _info(entity._attr_device_info)
     assert "via_device" not in device_info
     assert "via_device_id" not in device_info
 
@@ -175,7 +181,7 @@ def test_entity_device_info_via_device_fallback() -> None:
     """Test that Meter device info has no account link when no meter data."""
     coordinator = _make_coordinator(None)
     entity = NationalGridEntity(coordinator, "SP1")
-    device_info = entity._attr_device_info
+    device_info = _info(entity._attr_device_info)
     assert "via_device" not in device_info
     assert "via_device_id" not in device_info
 
@@ -186,7 +192,7 @@ def test_account_entity_device_info() -> None:
     coordinator.config_entry = MagicMock()
     coordinator.config_entry.entry_id = "test_entry"
     entity = NationalGridAccountEntity(coordinator, "acct1")
-    device_info = entity._attr_device_info
+    device_info = _info(entity._attr_device_info)
     assert device_info is not None
     assert ("national_grid_us", "acct1") in device_info["identifiers"]
     assert device_info["name"] == "National Grid acct1"
@@ -212,5 +218,5 @@ def test_entity_device_info_with_service_address() -> None:
     )
     coordinator = _make_coordinator(meter_data)
     entity = NationalGridEntity(coordinator, "SP1")
-    device_info = entity._attr_device_info
+    device_info = _info(entity._attr_device_info)
     assert device_info.get("suggested_area") == "123 Main St"

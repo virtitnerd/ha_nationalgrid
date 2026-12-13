@@ -1,8 +1,10 @@
 {
   "domain": "national_grid_us",
   "name": "National Grid US",
+  "categories": ["energy.meters_monitoring"],
   "codeowners": ["@virtitnerd"],
   "config_flow": true,
+  "connectivity": ["cloud"],
   "dependencies": ["recorder"],
   "documentation": "https://github.com/virtitnerd/ha_nationalgrid",
   "integration_type": "hub",

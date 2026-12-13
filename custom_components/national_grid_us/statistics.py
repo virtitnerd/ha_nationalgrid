@@ -1151,8 +1151,10 @@ async def async_import_cost_statistics(  # noqa: PLR0913
     The usage statistic must already be committed to the recorder. With
     `replace_series` (the interval series, which is cleared and reimported on
     every refresh) the cost twin is cleared and rebuilt the same way. Otherwise
-    only `COST_REPRICE_WINDOW` is rewritten (everything on a full refresh) and
-    the sum continues from the last cost row before the window.
+    only `COST_REPRICE_WINDOW` is rewritten and the sum continues from the last
+    cost row before the window. Everything is rewritten on a full refresh, and
+    when the cost series has no rows yet: an existing install that gains cost
+    statistics gets its whole usage history priced, not just the window.
     """
     rates = RateTable(bills)
     if not rates:
@@ -1162,7 +1164,12 @@ async def async_import_cost_statistics(  # noqa: PLR0913
     cost_id = cost_statistic_id(usage_statistic_id)
     now = dt_util.utcnow()
 
-    if replace_series or full_refresh:
+    rewrite_all = (
+        replace_series
+        or full_refresh
+        or not await _get_last_statistic_start(hass, cost_id)
+    )
+    if rewrite_all:
         window_start = datetime.fromtimestamp(0, tz=UTC)
         start_sum = 0.0
     else:

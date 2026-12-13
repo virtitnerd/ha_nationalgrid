@@ -233,7 +233,7 @@ Statistics IDs include the account ID and service point to ensure uniqueness acr
 
 ### Smart Meter Cost
 
-The Energy dashboard can't apply a static or entity price to external statistics, so each smart-meter consumption series gets a matching `_cost` series. Each hour's usage is multiplied by the blended rate of the bill whose billing period covers it (total charges ÷ billed usage). Hours after your newest bill are priced at the blended rate of your last three bills (the same figure as the **Avg Cost per Unit** sensor) and are repriced once their bill arrives: every refresh rewrites the last 75 days.
+The Energy dashboard can't apply a static or entity price to external statistics, so each smart-meter consumption series gets a matching `_cost` series. Each hour's usage is multiplied by the blended rate of the bill whose billing period covers it (total charges ÷ billed usage). Hours after your newest bill are priced at the blended rate of your last three bills (the same figure as the **Avg Cost per Unit** sensor) and are repriced once their bill arrives: every refresh rewrites the last 75 days. The first time a cost series is created, including on an existing install, all of the meter's usage history is priced.
 
 - This is a blended rate, not a tariff model. Fixed charges are spread across every kWh or therm, so hourly values are estimates; each billing period's total matches the bill.
 - Return to grid / solar is not priced, and meters that export to the grid (net-metered solar) get no cost series at all: their billed kWh may be net of export, which would make the rate far too high.

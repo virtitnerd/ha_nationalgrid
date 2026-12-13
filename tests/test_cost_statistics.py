@@ -203,6 +203,7 @@ async def test_cost_import_incremental_continues_sum(
     )
     executor = AsyncMock(
         side_effect=[
+            {COST_ID: [{"start": hour.timestamp()}]},  # the cost series has rows
             {COST_ID: [{"sum": 5.0}, {"sum": 12.5}]},  # last cost sum before window
             _change_rows((hour, 4.0)),
         ]
@@ -213,15 +214,44 @@ async def test_cost_import_incremental_continues_sum(
         hass, usage_statistic_id=USAGE_ID, name="Cost", bills=BILLS, full_refresh=False
     )
 
-    sum_query = executor.await_args_list[0].args[0]
+    sum_query = executor.await_args_list[1].args[0]
     window_start = sum_query.args[2]
     assert sum_query.args[3] == {COST_ID}
     assert timedelta(days=74) < datetime.now(tz=UTC) - window_start < timedelta(days=76)
-    assert executor.await_args_list[1].args[0].args[1] == window_start
+    assert executor.await_args_list[2].args[0].args[1] == window_start
     rows = mock_add_stats.call_args[0][2]
     # After the newest bill: recent-bills estimate of 0.25/kWh
     assert rows[0]["state"] == pytest.approx(1.0)
     assert rows[0]["sum"] == pytest.approx(13.5)
+
+
+@patch(f"{STATS}.async_add_external_statistics")
+@patch(f"{STATS}.get_instance")
+async def test_cost_import_new_series_prices_all_history(
+    mock_get_instance, mock_add_stats, hass
+) -> None:
+    """A cost series with no rows yet is priced from the start of usage.
+
+    An existing install never has another first refresh, so without this only
+    the reprice window of its usage history would get a cost.
+    """
+    executor = AsyncMock(
+        side_effect=[
+            {},  # no cost rows yet
+            _change_rows((datetime(2026, 7, 20, 16, tzinfo=UTC), 1.0)),
+        ]
+    )
+    mock_get_instance.return_value.async_add_executor_job = executor
+
+    await async_import_cost_statistics(
+        hass, usage_statistic_id=USAGE_ID, name="Cost", bills=BILLS, full_refresh=False
+    )
+
+    # No sum lookup: the usage read goes back to the epoch
+    assert executor.await_count == 2
+    assert executor.await_args.args[0].args[1] == datetime.fromtimestamp(0, tz=UTC)
+    rows = mock_add_stats.call_args[0][2]
+    assert [r["sum"] for r in rows] == pytest.approx([0.20])
 
 
 @patch(f"{STATS}.async_add_external_statistics")

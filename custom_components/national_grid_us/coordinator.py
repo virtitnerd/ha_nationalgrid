@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 from py_nationalgrid import NationalGridClient, NationalGridConfig, create_cookie_jar
 from py_nationalgrid.exceptions import (
     CannotConnectError,
@@ -21,8 +24,8 @@ from py_nationalgrid.exceptions import (
 from .const import _LOGGER, CONF_SELECTED_ACCOUNTS, DOMAIN
 
 if TYPE_CHECKING:
-    import asyncio
     import logging
+    from collections.abc import Awaitable
 
     from homeassistant.core import HomeAssistant
     from py_nationalgrid.models import (
@@ -46,6 +49,26 @@ _DATETIME_LOG_LEN = 16
 # even if AMI hasn't published in longer than this (safety bound on payload
 # size / request duration).
 _MAX_INTERVAL_LOOKBACK_DAYS = 7
+
+# Minute of each hour the scheduled refresh runs; 00:18 is the daily full one.
+DAILY_REFRESH_MINUTE = 18
+
+# Store key of the billing data saved by the last full refresh, and how long
+# to wait before writing it, so several changes collapse into one write.
+_BILLING_CACHE_KEY = "billing_cache"
+_STORE_SAVE_DELAY = 10
+
+# Requests in flight at once during a refresh. The independent calls of a
+# refresh run concurrently to keep startup short; this keeps the burst polite.
+_MAX_CONCURRENT_REQUESTS = 4
+
+
+async def _gather(*aws: Awaitable[None]) -> None:
+    """Run awaitables concurrently, let all finish, then raise the first error."""
+    results = await asyncio.gather(*aws, return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
 
 
 def meter_key(account_id: str, service_point: str) -> str:
@@ -136,19 +159,54 @@ class NationalGridDataUpdateCoordinator(
         self._is_midnight_refresh = False  # When True, force full hourly import
         self._pending_full_refresh = False  # Retry flag for failed full refreshes
         self._store: Store | None = None  # Initialised in _async_setup()
+        self._stored: dict[str, Any] = {}  # Mirror of what the store holds
+        self._request_slots = asyncio.Semaphore(_MAX_CONCURRENT_REQUESTS)
+        self.import_lock = asyncio.Lock()  # One statistics import at a time
+        # The first refresh after setup reuses cached billing data (see _async_setup)
+        self._startup_refresh = True
+        # Set when that startup refresh found no current cache; setup then starts
+        # a full refresh in the background
+        self.needs_full_refresh = False
 
     async def _async_setup(self) -> None:
         """Load persisted state and configure initial refresh mode.
 
         Called automatically by HA before the first data fetch.
         Reads from HA storage so that a completed initial import is not
-        re-run on every Home Assistant restart.
+        re-run on every Home Assistant restart, and so the first refresh can
+        reuse the billing data saved by the last full refresh.
         """
         self._store = Store(self.hass, 1, f"{DOMAIN}.{self.config_entry.entry_id}")
-        stored: dict = await self._store.async_load() or {}
-        if stored.get("initial_import_done", False):
+        self._stored = await self._store.async_load() or {}
+        if self._stored.get("initial_import_done", False):
             self._is_first_refresh = False
             _LOGGER.debug("Skipping full first-refresh — initial import already done")
+
+    def _billing_cache_current(self) -> bool:
+        """Return whether the cached billing data is from the latest daily refresh."""
+        cache = self._stored.get(_BILLING_CACHE_KEY)
+        if not isinstance(cache, dict):
+            return False
+        fetched_at = dt_util.parse_datetime(str(cache.get("fetched_at", "")))
+        if fetched_at is None:
+            return False
+        now = dt_util.now()
+        last_slot = now.replace(
+            hour=0, minute=DAILY_REFRESH_MINUTE, second=0, microsecond=0
+        )
+        if now < last_slot:
+            last_slot -= timedelta(days=1)
+        return fetched_at >= last_slot
+
+    def _save_billing_cache(self, billing: dict[str, dict[str, Any]]) -> None:
+        """Save the billing data of a full refresh for the next startup."""
+        if self._store is None:
+            return
+        self._stored[_BILLING_CACHE_KEY] = {
+            "fetched_at": dt_util.utcnow().isoformat(),
+            **billing,
+        }
+        self._store.async_delay_save(lambda: self._stored, _STORE_SAVE_DELAY)
 
     async def async_refresh_interval_only(self) -> None:
         """Refresh only interval data (skip AMI data)."""
@@ -185,9 +243,21 @@ class NationalGridDataUpdateCoordinator(
 
     async def _async_update_data(self) -> NationalGridCoordinatorData:
         """Update data via library."""
+        # After a restart, fetch only what entities need and reuse the cached
+        # billing data; a missed daily refresh is caught up in the background.
+        startup = (
+            self._startup_refresh
+            and not self._is_first_refresh
+            and not self._interval_only_mode
+            and not self._is_midnight_refresh
+        )
+        self._startup_refresh = False
+        if startup:
+            self.needs_full_refresh = not self._billing_cache_current()
+            self._interval_only_mode = True
         mode = "interval-only" if self._interval_only_mode else "full"
         try:
-            data = await self._fetch_all_data()
+            data = await self._fetch_all_data(startup=startup)
         except InvalidAuthError as exception:
             _LOGGER.error(
                 "Authentication failed during %s refresh: %s", mode, exception
@@ -203,18 +273,24 @@ class NationalGridDataUpdateCoordinator(
                 _LOGGER.warning("National Grid service unavailable: %s", exception)
             self._previous_update_success = False
             raise UpdateFailed(exception) from exception
+        finally:
+            if startup:
+                self._interval_only_mode = False
 
         if not self._previous_update_success:
             _LOGGER.info("National Grid service recovered")
         self._previous_update_success = True
         return data
 
-    async def _fetch_all_data(self) -> NationalGridCoordinatorData:  # noqa: PLR0912, PLR0915
+    async def _fetch_all_data(  # noqa: PLR0912, PLR0915
+        self, *, startup: bool = False
+    ) -> NationalGridCoordinatorData:
         """Fetch all data from the API."""
         selected_accounts: list[str] = self.config_entry.data.get(
             CONF_SELECTED_ACCOUNTS, []
         )
 
+        started = time.monotonic()
         if self._interval_only_mode:
             _LOGGER.info("Interval-only refresh started")
         else:
@@ -231,16 +307,31 @@ class NationalGridDataUpdateCoordinator(
         # Seed each accumulator dict from previous data to preserve stale data
         # on per-account errors.  Build NationalGridCoordinatorData at the end.
         prev = self.data
+        # A startup refresh skips the billing calls, so seed them from the cache.
+        cache: dict[str, Any] = (
+            self._stored.get(_BILLING_CACHE_KEY) or {} if startup and not prev else {}
+        )
+        if cache:
+            _LOGGER.info(
+                "Startup refresh - reusing billing data saved at %s",
+                cache.get("fetched_at"),
+            )
+
+        def _seed(name: str) -> dict:
+            if prev:
+                return dict(getattr(prev, name))
+            return dict(cache.get(name) or {})
+
         accounts = dict(prev.accounts) if prev else {}
         ami_usages = dict(prev.ami_usages) if prev else {}
-        bills = dict(prev.bills) if prev else {}
-        costs = dict(prev.costs) if prev else {}
-        electric_bill_history = dict(prev.electric_bill_history) if prev else {}
-        gas_bill_history = dict(prev.gas_bill_history) if prev else {}
+        bills = _seed("bills")
+        costs = _seed("costs")
+        electric_bill_history = _seed("electric_bill_history")
+        gas_bill_history = _seed("gas_bill_history")
         interval_reads = dict(prev.interval_reads) if prev else {}
         meters = dict(prev.meters) if prev else {}
-        reading_dates = dict(prev.reading_dates) if prev else {}
-        usages = dict(prev.usages) if prev else {}
+        reading_dates = _seed("reading_dates")
+        usages = _seed("usages")
 
         # Calculate from_month for usage query.
         # On first refresh: get up to 465 days of history
@@ -257,62 +348,73 @@ class NationalGridDataUpdateCoordinator(
         if not self._interval_only_mode:
             _LOGGER.debug("Fetching usages from month: %s", from_month)
 
-        for account_id in selected_accounts:
-            try:
-                await self._fetch_account_data(
-                    account_id,
-                    today,
-                    from_month,
-                    accounts,
-                    meters,
-                    usages,
-                    costs,
-                    bills,
-                    electric_bill_history,
-                    gas_bill_history,
-                    ami_usages,
-                    interval_reads,
-                )
-            except InvalidAuthError:
+        # Accounts are independent, so fetch them concurrently. Every account
+        # writes only under its own keys in the shared dicts.
+        # The next reading dates are one call for all accounts, so they run
+        # alongside the per-account fetches.
+        results, _ = await asyncio.gather(
+            asyncio.gather(
+                *(
+                    self._fetch_account_data(
+                        account_id,
+                        today,
+                        from_month,
+                        accounts,
+                        meters,
+                        usages,
+                        costs,
+                        bills,
+                        electric_bill_history,
+                        gas_bill_history,
+                        ami_usages,
+                        interval_reads,
+                    )
+                    for account_id in selected_accounts
+                ),
+                return_exceptions=True,
+            ),
+            self._fetch_reading_dates(selected_accounts, reading_dates),
+        )
+        for account_id, result in zip(selected_accounts, results, strict=True):
+            if isinstance(result, InvalidAuthError):
                 # Re-raise auth errors to trigger reauth flow.
-                raise
-            except (
-                CannotConnectError,
-                RetryExhaustedError,
-                NationalGridError,
-            ) as err:
+                raise result
+            if isinstance(
+                result, (CannotConnectError, RetryExhaustedError, NationalGridError)
+            ):
                 _LOGGER.warning(
-                    "Error fetching data for account %s: %s", account_id, err
+                    "Error fetching data for account %s: %s", account_id, result
                 )
-                continue
-
-        # Fetch next scheduled reading dates (one per account, not per meter)
-        if not self._interval_only_mode:
-            try:
-                account_links = await self.api.get_linked_accounts()
-                for link in account_links:
-                    acct_id = link.get("billingAccountId", "")
-                    if acct_id in selected_accounts:
-                        billing = link.get("billingAccount") or {}
-                        reading_dates[acct_id] = billing.get("nextSchedReadingDate")
-            except (CannotConnectError, RetryExhaustedError, NationalGridError) as err:
-                _LOGGER.debug("Could not fetch next reading dates: %s", err)
+            elif isinstance(result, BaseException):
+                raise result
 
         # Log completion at INFO level with summary
         if self._interval_only_mode:
             interval_count = sum(len(r) for r in interval_reads.values())
             _LOGGER.info(
-                "Interval-only refresh complete: %s interval reads fetched",
+                "Interval-only refresh complete in %.1fs: %s interval reads fetched",
+                time.monotonic() - started,
                 interval_count,
             )
         else:
             ami_count = sum(len(a) for a in ami_usages.values())
             interval_count = sum(len(r) for r in interval_reads.values())
             _LOGGER.info(
-                "Full refresh complete: %s AMI 15-min records,"
+                "Full refresh complete in %.1fs: %s AMI 15-min records,"
                 " %s interval reads fetched",
+                time.monotonic() - started,
                 ami_count,
                 interval_count,
+            )
+            self._save_billing_cache(
+                {
+                    "bills": bills,
+                    "costs": costs,
+                    "electric_bill_history": electric_bill_history,
+                    "gas_bill_history": gas_bill_history,
+                    "reading_dates": reading_dates,
+                    "usages": usages,
+                }
             )
 
         # After first successful refresh, mark as complete and persist so
@@ -322,7 +424,8 @@ class NationalGridDataUpdateCoordinator(
             self._is_first_refresh = False
             _LOGGER.info("First refresh complete - switching to incremental updates")
             if self._store is not None:
-                await self._store.async_save({"initial_import_done": True})
+                self._stored["initial_import_done"] = True
+                self._store.async_delay_save(lambda: self._stored, _STORE_SAVE_DELAY)
 
         return NationalGridCoordinatorData(
             accounts=accounts,
@@ -338,6 +441,24 @@ class NationalGridDataUpdateCoordinator(
             is_first_refresh=was_first_refresh,
             is_midnight_refresh=self._is_midnight_refresh,
         )
+
+    async def _fetch_reading_dates(
+        self, selected_accounts: list[str], reading_dates: dict[str, str | None]
+    ) -> None:
+        """Fetch the next scheduled reading date of each selected account."""
+        if self._interval_only_mode:
+            return
+        try:
+            async with self._request_slots:
+                account_links = await self.api.get_linked_accounts()
+        except (CannotConnectError, RetryExhaustedError, NationalGridError) as err:
+            _LOGGER.debug("Could not fetch next reading dates: %s", err)
+            return
+        for link in account_links:
+            acct_id = link.get("billingAccountId", "")
+            if acct_id in selected_accounts:
+                billing = link.get("billingAccount") or {}
+                reading_dates[acct_id] = billing.get("nextSchedReadingDate")
 
     async def _fetch_account_data(  # noqa: PLR0913
         self,
@@ -357,7 +478,8 @@ class NationalGridDataUpdateCoordinator(
         """Fetch billing, usage, cost, and AMI data for a single account."""
         # Fetch billing account info (always needed for premise number).
         _LOGGER.debug("Fetching billing account: %s", account_id)
-        billing_account = await self.api.get_billing_account(account_id)
+        async with self._request_slots:
+            billing_account = await self.api.get_billing_account(account_id)
         accounts[account_id] = billing_account
         _LOGGER.debug(
             "Billing account %s: region=%s, meters=%s",
@@ -383,35 +505,46 @@ class NationalGridDataUpdateCoordinator(
                     meter.get("fuelType"),
                 )
 
-        # Skip usage/cost/bill fetching in interval-only mode
-        if not self._interval_only_mode:
-            # Fetch energy usages.
-            usages[account_id] = await self._fetch_usages(account_id, from_month)
+        async def _fetch_billing_data() -> None:
+            """Fetch usage, cost and bill data, which do not depend on each other."""
 
-            # Fetch energy costs (company_code is the region from billing account).
-            costs[account_id] = await self._fetch_costs(
-                account_id, today, billing_account
+            async def _usages() -> None:
+                usages[account_id] = await self._fetch_usages(account_id, from_month)
+
+            async def _costs() -> None:
+                # company_code is the region from the billing account.
+                costs[account_id] = await self._fetch_costs(
+                    account_id, today, billing_account
+                )
+
+            async def _bills() -> None:
+                bills[account_id] = await self._fetch_bills(account_id)
+
+            await _gather(
+                _usages(),
+                _costs(),
+                _bills(),
+                # Business portal bill history (utility/supplier charge breakdown).
+                self._fetch_bill_history(
+                    accounts, account_id, electric_bill_history, gas_bill_history
+                ),
             )
 
-            # Fetch bill history.
-            bills[account_id] = await self._fetch_bills(account_id)
-
-            # Fetch business portal bill history (utility/supplier charge breakdown).
-            await self._fetch_bill_history(
-                accounts, account_id, electric_bill_history, gas_bill_history
-            )
-
-        # Fetch AMI and interval read data for AMI-capable meters.
-        # In interval-only mode: skips slow GraphQL AMI fetch, does interval reads only.
-        # In full mode: fetches both AMI 15-min data and interval reads.
-        await self._fetch_ami_data(
-            account_id,
-            billing_account,
-            meter_nodes,
-            today,
-            ami_usages,
-            interval_reads,
-            is_first_refresh=self._is_first_refresh,
+        # The billing data and the AMI data are independent, so fetch them
+        # together. Usage/cost/bill fetching is skipped in interval-only mode.
+        # AMI: in interval-only mode the slow GraphQL fetch is skipped and only
+        # the interval reads run; in full mode both run.
+        await _gather(
+            self._fetch_ami_data(
+                account_id,
+                billing_account,
+                meter_nodes,
+                today,
+                ami_usages,
+                interval_reads,
+                is_first_refresh=self._is_first_refresh,
+            ),
+            *([] if self._interval_only_mode else [_fetch_billing_data()]),
         )
 
     async def _fetch_usages(
@@ -428,10 +561,11 @@ class NationalGridDataUpdateCoordinator(
 
         """
         try:
-            account_usages = await self.api.get_energy_usages(
-                account_number=account_id,
-                from_month=from_month,
-            )
+            async with self._request_slots:
+                account_usages = await self.api.get_energy_usages(
+                    account_number=account_id,
+                    from_month=from_month,
+                )
             _LOGGER.debug(
                 "Fetched %s usage records for account %s",
                 len(account_usages),
@@ -464,11 +598,12 @@ class NationalGridDataUpdateCoordinator(
             if not region:
                 _LOGGER.debug("No region for account %s, skipping costs", account_id)
                 return []
-            account_costs = await self.api.get_energy_usage_costs(
-                account_number=account_id,
-                query_date=today,
-                company_code=region,
-            )
+            async with self._request_slots:
+                account_costs = await self.api.get_energy_usage_costs(
+                    account_number=account_id,
+                    query_date=today,
+                    company_code=region,
+                )
             _LOGGER.debug(
                 "Fetched %s cost records for account %s",
                 len(account_costs),
@@ -492,7 +627,8 @@ class NationalGridDataUpdateCoordinator(
     async def _fetch_bills(self, account_id: str) -> list[Bill]:
         """Fetch bill history for an account."""
         try:
-            bills = await self.api.get_bills(account_id)
+            async with self._request_slots:
+                bills = await self.api.get_bills(account_id)
             _LOGGER.debug("Fetched %s bills for account %s", len(bills), account_id)
         except (
             CannotConnectError,
@@ -537,11 +673,12 @@ class NationalGridDataUpdateCoordinator(
 
         if "ELECTRIC" in fuel_types:
             try:
-                electric_bill_history[
-                    account_id
-                ] = await self.api.get_electric_bill_history(
-                    account_id, customer_number
-                )
+                async with self._request_slots:
+                    electric_bill_history[
+                        account_id
+                    ] = await self.api.get_electric_bill_history(
+                        account_id, customer_number
+                    )
                 _LOGGER.debug(
                     "Fetched %s electric bill history records for account %s",
                     len(electric_bill_history[account_id]),
@@ -556,9 +693,10 @@ class NationalGridDataUpdateCoordinator(
 
         if "GAS" in fuel_types:
             try:
-                gas_bill_history[account_id] = await self.api.get_gas_bill_history(
-                    account_id, customer_number
-                )
+                async with self._request_slots:
+                    gas_bill_history[account_id] = await self.api.get_gas_bill_history(
+                        account_id, customer_number
+                    )
                 _LOGGER.debug(
                     "Fetched %s gas bill history records for account %s",
                     len(gas_bill_history[account_id]),
@@ -589,6 +727,7 @@ class NationalGridDataUpdateCoordinator(
         Interval reads are always fetched for electric meters regardless of mode.
         """
         premise_number = str(billing_account.get("premiseNumber", ""))
+        fetches: list[Awaitable[None]] = []
         for meter in meter_nodes:
             if not meter.get("hasAmiSmartMeter"):
                 continue
@@ -599,20 +738,27 @@ class NationalGridDataUpdateCoordinator(
             # Skip AMI fetch in interval-only mode
             # (AMI data only updates once daily around midnight)
             if not self._interval_only_mode:
-                await self._fetch_ami_graphql_data(
-                    meter,
-                    premise_number,
-                    sp,
-                    today,
-                    ami_usages,
-                    key=meter_key(account_id, sp),
-                    is_first_refresh=is_first_refresh,
+                fetches.append(
+                    self._fetch_ami_graphql_data(
+                        meter,
+                        premise_number,
+                        sp,
+                        today,
+                        ami_usages,
+                        key=meter_key(account_id, sp),
+                        is_first_refresh=is_first_refresh,
+                    )
                 )
 
             # Always fetch interval reads for electric meters (fast REST endpoint)
-            await self._fetch_interval_reads(
-                meter, premise_number, sp, account_id, interval_reads
+            fetches.append(
+                self._fetch_interval_reads(
+                    meter, premise_number, sp, account_id, interval_reads
+                )
             )
+
+        # Meters, and the two kinds of reads of one meter, are independent.
+        await _gather(*fetches)
 
     async def _fetch_interval_reads(
         self,
@@ -655,11 +801,12 @@ class NationalGridDataUpdateCoordinator(
             start_dt = max(ami_last_hour_local, max_lookback)
 
         try:
-            reads = await self.api.get_interval_reads(
-                premise_number=premise_number,
-                service_point_number=sp,
-                start_datetime=start_dt,
-            )
+            async with self._request_slots:
+                reads = await self.api.get_interval_reads(
+                    premise_number=premise_number,
+                    service_point_number=sp,
+                    start_datetime=start_dt,
+                )
         except (
             CannotConnectError,
             RetryExhaustedError,
@@ -678,11 +825,12 @@ class NationalGridDataUpdateCoordinator(
                 err,
             )
             try:
-                reads = await self.api.get_interval_reads(
-                    premise_number=premise_number,
-                    service_point_number=sp,
-                    start_datetime=default_start,
-                )
+                async with self._request_slots:
+                    reads = await self.api.get_interval_reads(
+                        premise_number=premise_number,
+                        service_point_number=sp,
+                        start_datetime=default_start,
+                    )
             except (
                 CannotConnectError,
                 RetryExhaustedError,
@@ -784,11 +932,12 @@ class NationalGridDataUpdateCoordinator(
         # Pass 1: bulk history (hourly records)
         bulk_data: list[AmiEnergyUsage] = []
         try:
-            bulk_data = await self.api.get_ami_energy_usages(
-                date_from=date_from,
-                date_to=bulk_end,
-                **meter_kwargs,  # type: ignore[arg-type]
-            )
+            async with self._request_slots:
+                bulk_data = await self.api.get_ami_energy_usages(
+                    date_from=date_from,
+                    date_to=bulk_end,
+                    **meter_kwargs,  # type: ignore[arg-type]
+                )
         except (
             CannotConnectError,
             RetryExhaustedError,
@@ -803,11 +952,12 @@ class NationalGridDataUpdateCoordinator(
                     err,
                 )
                 try:
-                    bulk_data = await self.api.get_ami_energy_usages_15min(
-                        date_from=date_from,
-                        date_to=bulk_end,
-                        **meter_kwargs,  # type: ignore[arg-type]
-                    )
+                    async with self._request_slots:
+                        bulk_data = await self.api.get_ami_energy_usages_15min(
+                            date_from=date_from,
+                            date_to=bulk_end,
+                            **meter_kwargs,  # type: ignore[arg-type]
+                        )
                 except (
                     CannotConnectError,
                     RetryExhaustedError,
@@ -825,11 +975,12 @@ class NationalGridDataUpdateCoordinator(
         # Pass 2: recent 72 h at 15-min resolution
         recent_data: list[AmiEnergyUsage] = []
         try:
-            recent_data = await self.api.get_ami_energy_usages_15min(
-                date_from=cutoff,
-                date_to=today,
-                **meter_kwargs,  # type: ignore[arg-type]
-            )
+            async with self._request_slots:
+                recent_data = await self.api.get_ami_energy_usages_15min(
+                    date_from=cutoff,
+                    date_to=today,
+                    **meter_kwargs,  # type: ignore[arg-type]
+                )
         except (
             CannotConnectError,
             RetryExhaustedError,
@@ -1042,9 +1193,8 @@ class NationalGridDataUpdateCoordinator(
         )
         self._is_first_refresh = True
         if self._store is not None:
-            self.hass.async_create_task(
-                self._store.async_save({"initial_import_done": False})
-            )
+            self._stored["initial_import_done"] = False
+            self._store.async_delay_save(lambda: self._stored, _STORE_SAVE_DELAY)
 
     async def async_force_refresh_meter(self, key: str) -> None:
         """Fetch full AMI history for one meter and re-import its statistics.
@@ -1084,4 +1234,7 @@ class NationalGridDataUpdateCoordinator(
         # at module level; statistics.py imports coordinator only under TYPE_CHECKING)
         from .statistics import async_import_meter_statistics  # noqa: PLC0415
 
-        await async_import_meter_statistics(self.hass, self, key, force_import_all=True)
+        async with self.import_lock:
+            await async_import_meter_statistics(
+                self.hass, self, key, force_import_all=True
+            )

@@ -1122,10 +1122,14 @@ async def test_import_billed_stats_skips_future_days(
     assert stats[-1]["sum"] == 10.0
 
 
+@patch(
+    "custom_components.national_grid_us.statistics._import_ami_cost_stats",
+    new_callable=AsyncMock,
+)
 @patch("custom_components.national_grid_us.statistics.async_add_external_statistics")
 @patch("custom_components.national_grid_us.statistics.get_instance")
 async def test_import_billed_stats_skips_ami_and_ambiguous_meters(
-    mock_get_instance, mock_add_stats, hass
+    mock_get_instance, mock_add_stats, mock_cost, hass
 ) -> None:
     """Test AMI meters and several non-AMI meters of one fuel are skipped."""
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
@@ -1151,6 +1155,7 @@ async def test_import_billed_stats_skips_ami_and_ambiguous_meters(
     await async_import_all_statistics(hass, coordinator)
 
     assert not mock_add_stats.called
+    mock_cost.assert_awaited_once()
 
 
 @patch("custom_components.national_grid_us.statistics.async_add_external_statistics")

@@ -985,9 +985,7 @@ def _single_meter_per_account_fuel(
     data = coordinator.data
     groups: dict[tuple[str, str], list[str]] = {}
     for key in keys:
-        meter_data = data.meters.get(key)
-        if meter_data is None:
-            continue
+        meter_data = data.meters[key]
         fuel_type = str(meter_data.meter.get("fuelType", ""))
         if fuel_type not in _BILLED_QUANTITY_FIELDS:
             continue
@@ -1244,8 +1242,17 @@ async def _import_ami_cost_stats(
     series are not priced.
     """
     data = coordinator.data
+    # Usage is read back from the recorder, so this refresh need not have
+    # fetched AMI readings: the startup refresh only fetches interval reads.
+    ami_keys = [
+        key
+        for key, meter_data in data.meters.items()
+        if meter_data.meter.get("hasAmiSmartMeter")
+        or key in data.ami_usages
+        or key in data.interval_reads
+    ]
     candidates = _single_meter_per_account_fuel(
-        coordinator, data.ami_usages, "with AMI", "cost"
+        coordinator, ami_keys, "with AMI", "cost"
     )
     jobs: list[tuple[str, str, list[Bill], bool]] = []
     for (account_id, fuel_type), key in candidates.items():

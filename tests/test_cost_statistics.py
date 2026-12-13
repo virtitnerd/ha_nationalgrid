@@ -360,6 +360,39 @@ async def test_import_all_prices_ami_series(
 @patch(WAIT, new_callable=AsyncMock)
 @patch(f"{STATS}.async_import_cost_statistics", new_callable=AsyncMock)
 @patch(f"{STATS}.get_instance")
+async def test_startup_refresh_without_ami_readings_still_prices(
+    mock_get_instance, mock_cost, mock_wait, hass
+) -> None:
+    """The interval-only startup refresh has no AMI readings but is still priced.
+
+    Interval usage is rebuilt on every refresh, so its cost must be too, or
+    the old interval cost would linger.
+    """
+    mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
+    smart = _meter("sp1", "Electric")
+    smart.meter["hasAmiSmartMeter"] = True
+    coordinator = MagicMock()
+    coordinator.data = NationalGridCoordinatorData(
+        accounts={"acct1": {"billingAccountId": "acct1"}},
+        # A billed-only gas meter stays with the billed series.
+        meters={"e": smart, "g": _meter("sp2", "Gas")},
+        electric_bill_history={"acct1": ELECTRIC_HISTORY},
+        gas_bill_history={"acct1": GAS_HISTORY},
+        interval_reads={"e": []},
+    )
+
+    await async_import_all_statistics(hass, coordinator)
+
+    mock_wait.assert_awaited_once()
+    assert {c.kwargs["usage_statistic_id"] for c in mock_cost.await_args_list} == {
+        "national_grid_us:acct1_sp1_electric_hourly_usage",
+        "national_grid_us:acct1_sp1_electric_interval_usage",
+    }
+
+
+@patch(WAIT, new_callable=AsyncMock)
+@patch(f"{STATS}.async_import_cost_statistics", new_callable=AsyncMock)
+@patch(f"{STATS}.get_instance")
 async def test_import_all_skips_cost_for_multiple_ami_meters(
     mock_get_instance, mock_cost, mock_wait, hass, caplog
 ) -> None:

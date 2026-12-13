@@ -13,6 +13,7 @@ from homeassistant.components.recorder.statistics import (
     get_metadata,
 )
 from homeassistant.components.recorder.tasks import SynchronizeTask
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant.components.recorder.common import (
     async_wait_recording_done,
 )
@@ -22,6 +23,7 @@ from custom_components.national_grid_us.coordinator import (
     NationalGridCoordinatorData,
 )
 from custom_components.national_grid_us.statistics import (
+    COST_REPRICE_WINDOW,
     Bill,
     RateTable,
     _async_wait_for_recorder,
@@ -217,12 +219,48 @@ async def test_cost_import_incremental_continues_sum(
     sum_query = executor.await_args_list[1].args[0]
     window_start = sum_query.args[2]
     assert sum_query.args[3] == {COST_ID}
-    assert timedelta(days=74) < datetime.now(tz=UTC) - window_start < timedelta(days=76)
+    assert window_start == dt_util.as_utc(
+        dt_util.start_of_local_day(dt_util.now() - COST_REPRICE_WINDOW)
+    )
     assert executor.await_args_list[2].args[0].args[1] == window_start
     rows = mock_add_stats.call_args[0][2]
     # After the newest bill: recent-bills estimate of 0.25/kWh
     assert rows[0]["state"] == pytest.approx(1.0)
     assert rows[0]["sum"] == pytest.approx(13.5)
+
+
+@patch(f"{STATS}.async_add_external_statistics")
+@patch(f"{STATS}.get_instance")
+async def test_cost_import_skips_unchanged_hourly_refresh(
+    mock_get_instance, mock_add_stats, hass, freezer
+) -> None:
+    """An hourly refresh with no new usage does not rewrite the window."""
+    freezer.move_to("2026-12-13 15:18:00+00:00")
+    hour = datetime(2026, 12, 11, 16, tzinfo=UTC)
+
+    def _responses() -> list:
+        return [
+            {COST_ID: [{"start": hour.timestamp()}]},  # the cost series has rows
+            {COST_ID: [{"sum": 12.5}]},  # last cost sum before window
+            _change_rows((hour, 4.0)),
+        ]
+
+    executor = AsyncMock(side_effect=_responses())
+    mock_get_instance.return_value.async_add_executor_job = executor
+    await async_import_cost_statistics(
+        hass, usage_statistic_id=USAGE_ID, name="Cost", bills=BILLS, full_refresh=False
+    )
+    first_window = executor.await_args_list[1].args[0].args[2]
+    assert mock_add_stats.call_count == 1
+
+    freezer.tick(timedelta(hours=1))
+    executor.side_effect = _responses()
+    await async_import_cost_statistics(
+        hass, usage_statistic_id=USAGE_ID, name="Cost", bills=BILLS, full_refresh=False
+    )
+
+    assert executor.await_args_list[4].args[0].args[2] == first_window
+    assert mock_add_stats.call_count == 1
 
 
 @patch(f"{STATS}.async_add_external_statistics")

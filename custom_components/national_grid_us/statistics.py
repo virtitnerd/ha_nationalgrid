@@ -1173,8 +1173,10 @@ async def async_import_cost_statistics(  # noqa: PLR0913
         window_start = datetime.fromtimestamp(0, tz=UTC)
         start_sum = 0.0
     else:
-        window_start = (now - COST_REPRICE_WINDOW).replace(
-            minute=0, second=0, microsecond=0
+        # Local midnight, so the window only moves once a day and unchanged
+        # hourly refreshes are skipped
+        window_start = dt_util.as_utc(
+            dt_util.start_of_local_day(dt_util.now() - COST_REPRICE_WINDOW)
         )
         start_sum = await _get_sum_before(hass, cost_id, window_start)
 

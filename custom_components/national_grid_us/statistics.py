@@ -1245,7 +1245,7 @@ async def _import_ami_cost_stats(
 
     Skips a fuel type when the account has more than one AMI meter of it, like
     the billed series do, and net-metered (solar) electric meters, whose billed
-    kWh may be net of export and would give a far too high rate. Return-to-grid
+    kWh is net of export and would give a far too high rate. Return-to-grid
     series are not priced.
     """
     data = coordinator.data
@@ -1276,7 +1276,7 @@ async def _import_ami_cost_stats(
             if key not in warned:
                 warned.add(key)
                 _LOGGER.warning(
-                    "Meter %s exports to the grid; billed kWh may be net of "
+                    "Meter %s exports to the grid; billed kWh is net of "
                     "export, so cost statistics are not created for it",
                     sp,
                 )

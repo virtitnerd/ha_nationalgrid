@@ -46,6 +46,7 @@ from homeassistant.components.recorder.statistics import (
     get_last_statistics,
     statistics_during_period,
 )
+from homeassistant.components.recorder.tasks import SynchronizeTask
 from homeassistant.const import UnitOfEnergy
 from homeassistant.util import dt as dt_util
 
@@ -66,7 +67,24 @@ if TYPE_CHECKING:  # pragma: no cover
 
     from homeassistant.core import HomeAssistant
 
-    from .coordinator import NationalGridDataUpdateCoordinator
+    from .coordinator import (
+        NationalGridCoordinatorData,
+        NationalGridDataUpdateCoordinator,
+    )
+
+# hass.data key: what each rewritten series last received, to skip identical writes
+_WRITTEN_KEY = f"{DOMAIN}_written_series"
+# How far back to look first for the last sum before an import window
+_SUM_LOOKBACK = timedelta(days=31)
+
+
+def _unchanged(hass: HomeAssistant, statistic_id: str, content: object) -> bool:
+    """Return True if this series last received the same content; else record it."""
+    written: dict[str, object] = hass.data.setdefault(_WRITTEN_KEY, {})
+    if written.get(statistic_id) == content:
+        return True
+    written[statistic_id] = content
+    return False
 
 
 def _build_statistic_metadata(
@@ -204,6 +222,9 @@ async def async_import_all_statistics(
     # Only force-import all hourly data on first refresh (or
     # force_full_refresh which resets to first refresh).
     force_hourly_import = data.is_first_refresh
+    if force_hourly_import:
+        # A full import rewrites every series, unchanged or not.
+        hass.data.pop(_WRITTEN_KEY, None)
     is_midnight_refresh = data.is_midnight_refresh
 
     mode = (
@@ -263,8 +284,8 @@ async def async_import_all_statistics(
     # Import billed usage/cost for meters without AMI data
     await _import_billed_stats(hass, coordinator)
 
-    # Price the AMI usage series imported above, in the background (see there)
-    _schedule_ami_cost_stats(hass, coordinator)
+    # Price the AMI usage series imported above (reads them back from recorder)
+    await _import_ami_cost_stats(hass, coordinator)
 
     _LOGGER.info("Statistics import complete")
 
@@ -409,23 +430,9 @@ async def _get_last_sum_and_ts(  # noqa: PLR0913
         if earliest_ts is not None:
             # Query for statistics before the 5-day window
             earliest_dt = datetime.fromtimestamp(earliest_ts, tz=UTC)
-            stats = await get_instance(hass).async_add_executor_job(
-                partial(
-                    statistics_during_period,
-                    hass,
-                    datetime.fromtimestamp(0, tz=UTC),  # From epoch
-                    earliest_dt,  # Until start of window
-                    {statistic_id},
-                    "hour",
-                    None,
-                    {"sum"},
-                )
-            )
+            last_sum = await _last_sum_before(hass, statistic_id, earliest_dt)
 
-            if stats.get(statistic_id):
-                # Get the last (most recent) statistic before the window
-                last_stat = stats[statistic_id][-1]
-                last_sum = last_stat.get("sum") or 0.0
+            if last_sum is not None:
                 _LOGGER.info(
                     "Midnight refresh for %s: importing all %d readings "
                     "in 5-day window (continuing from sum=%.3f before %s)",
@@ -661,20 +668,6 @@ async def _import_interval_stats(  # noqa: PLR0913
         stat_name = f"{display} Electric Interval Usage"
         stat_type = "consumption"
 
-    _LOGGER.info(
-        "Interval %s: cutoff=%s (AMI last hour=%s), clearing and reimporting",
-        stat_type,
-        datetime.fromtimestamp(cutoff_ts, tz=UTC).strftime("%Y-%m-%d %H:%M UTC"),
-        datetime.fromtimestamp(ami_last_ts, tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
-        if ami_last_ts
-        else "none",
-    )
-
-    # Clear existing stats then yield to event loop before writing new ones
-    recorder = get_instance(hass)
-    recorder.async_clear_statistics([stat_id])
-    await asyncio.sleep(0)
-
     hourly_buckets = _bucket_interval_reads(
         reads,
         cutoff_ts,
@@ -689,6 +682,24 @@ async def _import_interval_stats(  # noqa: PLR0913
         hour_total = hourly_buckets[hour_start]
         running_sum += hour_total
         stats.append(StatisticData(start=hour_start, state=hour_total, sum=running_sum))
+
+    if _unchanged(hass, stat_id, [(s["start"], s["state"]) for s in stats]):
+        _LOGGER.debug("Interval %s: unchanged for %s", stat_type, service_point)
+        return
+
+    _LOGGER.info(
+        "Interval %s: cutoff=%s (AMI last hour=%s), clearing and reimporting",
+        stat_type,
+        datetime.fromtimestamp(cutoff_ts, tz=UTC).strftime("%Y-%m-%d %H:%M UTC"),
+        datetime.fromtimestamp(ami_last_ts, tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
+        if ami_last_ts
+        else "none",
+    )
+
+    # Clear existing stats then yield to event loop before writing new ones
+    recorder = get_instance(hass)
+    recorder.async_clear_statistics([stat_id])
+    await asyncio.sleep(0)
 
     if not stats:
         _LOGGER.info(
@@ -900,6 +911,9 @@ async def _import_daily_series(  # noqa: PLR0913
     days = sorted(day for day in daily if day <= today)
     if not days:
         return
+    if _unchanged(hass, statistic_id, [(day, daily[day]) for day in days]):
+        _LOGGER.debug("Daily billed stats unchanged for %s", statistic_id)
+        return
 
     first = days[0]
     window_start = datetime(first.year, first.month, first.day, tzinfo=tz)
@@ -927,21 +941,33 @@ async def _get_sum_before(
     hass: HomeAssistant, statistic_id: str, before: datetime
 ) -> float:
     """Return the cumulative sum of the last stat starting before `before`."""
-    stats = await get_instance(hass).async_add_executor_job(
-        partial(
-            statistics_during_period,
-            hass,
-            datetime.fromtimestamp(0, tz=UTC),
-            before,
-            {statistic_id},
-            "hour",
-            None,
-            {"sum"},
+    return await _last_sum_before(hass, statistic_id, before) or 0.0
+
+
+async def _last_sum_before(
+    hass: HomeAssistant, statistic_id: str, before: datetime
+) -> float | None:
+    """Return the sum of the last stat starting before `before`, or None.
+
+    Looks in the month before first and only scans back to the epoch when that
+    finds nothing, so a routine import does not read years of rows.
+    """
+    for start in (before - _SUM_LOOKBACK, datetime.fromtimestamp(0, tz=UTC)):
+        stats = await get_instance(hass).async_add_executor_job(
+            partial(
+                statistics_during_period,
+                hass,
+                start,
+                before,
+                {statistic_id},
+                "hour",
+                None,
+                {"sum"},
+            )
         )
-    )
-    if stats.get(statistic_id):
-        return stats[statistic_id][-1].get("sum") or 0.0
-    return 0.0
+        if stats.get(statistic_id):
+            return stats[statistic_id][-1].get("sum") or 0.0
+    return None
 
 
 def _single_meter_per_account_fuel(
@@ -991,8 +1017,8 @@ def _single_meter_per_account_fuel(
 COST_REPRICE_WINDOW = timedelta(days=75)
 # Bills averaged for hours not yet covered by a bill.
 RECENT_BILLS_FOR_ESTIMATE = 3
-# hass.data key for the lock serializing cost imports.
-_COST_LOCK_KEY = f"{DOMAIN}_cost_statistics_lock"
+# hass.data key: net-metered meters already warned about (warn once each)
+_NET_METERED_WARNED_KEY = f"{DOMAIN}_cost_net_metered_warned"
 
 
 @dataclass(frozen=True)
@@ -1105,11 +1131,12 @@ async def _hourly_changes(
             {"change"},
         )
     )
-    return [
-        (datetime.fromtimestamp(row["start"], tz=UTC), row["change"])
-        for row in result.get(statistic_id, [])
-        if row.get("change") is not None
-    ]
+    changes: list[tuple[datetime, float]] = []
+    for row in result.get(statistic_id, []):
+        change = row.get("change")
+        if change is not None:
+            changes.append((datetime.fromtimestamp(row["start"], tz=UTC), change))
+    return changes
 
 
 async def async_import_cost_statistics(  # noqa: PLR0913
@@ -1147,13 +1174,15 @@ async def async_import_cost_statistics(  # noqa: PLR0913
         start_sum = await _get_sum_before(hass, cost_id, window_start)
 
     usage = await _hourly_changes(hass, usage_statistic_id, window_start, now)
+    rows = build_cost_rows(usage, rates, start_sum)
+    if _unchanged(hass, cost_id, [(r["start"], r["state"], r["sum"]) for r in rows]):
+        _LOGGER.debug("Cost stats unchanged for %s", cost_id)
+        return
     if replace_series:
         get_instance(hass).async_clear_statistics([cost_id])
-        await asyncio.sleep(0)
-    if not usage:
+    if not rows:
         return
 
-    rows = build_cost_rows(usage, rates, start_sum)
     metadata = _build_statistic_metadata(cost_id, name, None, None)
     async_add_external_statistics(hass, metadata, rows)
     _LOGGER.info(
@@ -1164,21 +1193,55 @@ async def async_import_cost_statistics(  # noqa: PLR0913
     )
 
 
-def _schedule_ami_cost_stats(
+async def _async_wait_for_recorder(hass: HomeAssistant) -> None:
+    """Wait until the recorder has processed everything queued so far.
+
+    `Recorder.async_block_till_done` is not enough: it returns at once when the
+    queue is empty, which is also the case while the recorder is still writing
+    the last task it took off the queue.
+    """
+    committed: asyncio.Future[None] = hass.loop.create_future()
+    get_instance(hass).queue_task(SynchronizeTask(committed))
+    await committed
+
+
+async def _is_net_metered(
+    hass: HomeAssistant, data: NationalGridCoordinatorData, key: str
+) -> bool:
+    """Return True if an electric meter sends power back to the grid.
+
+    Checks the readings in hand and, for a meter with no recent export (a solar
+    home in winter), whether a return series was ever imported.
+    """
+    if any(float(r.get("quantity", 0)) < 0 for r in data.ami_usages.get(key, [])):
+        return True
+    if any(float(r.get("value", 0)) < 0 for r in data.interval_reads.get(key, [])):
+        return True
+    meter_data = data.meters[key]
+    return_id, *_ = _resolve_hourly_stat_info(
+        meter_data.service_point,
+        meter_data.account_id,
+        is_gas=False,
+        return_only=True,
+    )
+    return bool(await _get_last_statistic_start(hass, return_id))
+
+
+async def _import_ami_cost_stats(
     hass: HomeAssistant,
     coordinator: NationalGridDataUpdateCoordinator,
-) -> asyncio.Task[None] | None:
-    """Start a background task pricing each AMI meter's consumption series.
+) -> None:
+    """Import cost statistics for each AMI meter's consumption series.
 
-    Cost is computed from usage read back from the recorder, so the task first
-    waits for the recorder to commit the usage just queued. The recorder does
-    not process its queue until Home Assistant has started, while startup waits
-    for every tracked task, so this wait must not happen in the (tracked)
-    statistics import itself: that would stall startup until its timeout.
-    Background tasks are not waited for during startup.
+    Runs at the end of the statistics import, which is a config entry
+    background task: the recorder only processes its queue once Home Assistant
+    has started, so waiting for it in a task that startup waits on would stall
+    startup until its timeout.
 
     Skips a fuel type when the account has more than one AMI meter of it, like
-    the billed series do. Return-to-grid series are not priced.
+    the billed series do, and net-metered (solar) electric meters, whose billed
+    kWh may be net of export and would give a far too high rate. Return-to-grid
+    series are not priced.
     """
     data = coordinator.data
     candidates = _single_meter_per_account_fuel(
@@ -1194,6 +1257,16 @@ def _schedule_ami_cost_stats(
         if not RateTable(bills):
             continue
         sp = data.meters[key].service_point
+        if not is_gas and await _is_net_metered(hass, data, key):
+            warned: set[str] = hass.data.setdefault(_NET_METERED_WARNED_KEY, set())
+            if key not in warned:
+                warned.add(key)
+                _LOGGER.warning(
+                    "Meter %s exports to the grid; billed kWh may be net of "
+                    "export, so cost statistics are not created for it",
+                    sp,
+                )
+            continue
         hourly_id, *_ = _resolve_hourly_stat_info(
             sp, account_id, is_gas=is_gas, return_only=False
         )
@@ -1204,37 +1277,20 @@ def _schedule_ami_cost_stats(
             jobs.append((interval_id, f"{display} Electric Interval Cost", bills, True))
 
     if not jobs:
-        return None
+        return
 
-    task = hass.async_create_background_task(
-        _async_run_cost_jobs(hass, jobs, full_refresh=data.is_first_refresh),
-        f"{DOMAIN} cost statistics import",
-    )
-    coordinator.cost_task = task
-    return task
+    # Usage rows are queued on the recorder; wait so they can be read back.
+    await _async_wait_for_recorder(hass)
 
-
-async def _async_run_cost_jobs(
-    hass: HomeAssistant,
-    jobs: list[tuple[str, str, list[Bill], bool]],
-    *,
-    full_refresh: bool,
-) -> None:
-    """Wait for the recorder, then import each cost series in turn.
-
-    Runs are serialized so a full refresh and a later incremental refresh
-    never write the same cost series at the same time.
-    """
-    lock: asyncio.Lock = hass.data.setdefault(_COST_LOCK_KEY, asyncio.Lock())
-    async with lock:
-        # Usage rows are queued on the recorder; wait so they can be read back.
-        await get_instance(hass).async_block_till_done()
-        for usage_id, name, bills, replace_series in jobs:
+    for usage_id, name, bills, replace_series in jobs:
+        try:
             await async_import_cost_statistics(
                 hass,
                 usage_statistic_id=usage_id,
                 name=name,
                 bills=bills,
-                full_refresh=full_refresh,
+                full_refresh=data.is_first_refresh,
                 replace_series=replace_series,
             )
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Cost statistics import failed for %s", usage_id)

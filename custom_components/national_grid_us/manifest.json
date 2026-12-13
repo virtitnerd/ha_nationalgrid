@@ -1,13 +1,15 @@
 {
   "domain": "national_grid_us",
   "name": "National Grid US",
+  "categories": ["energy.meters_monitoring"],
   "codeowners": ["@virtitnerd"],
   "config_flow": true,
+  "connectivity": ["cloud"],
   "dependencies": ["recorder"],
   "documentation": "https://github.com/virtitnerd/ha_nationalgrid",
   "integration_type": "hub",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/virtitnerd/ha_nationalgrid/issues",
-  "requirements": ["py-nationalgrid==0.6.8"],
+  "requirements": ["py-nationalgrid==0.7.0"],
   "version": "0.0.0-dev"
 }

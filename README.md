@@ -13,6 +13,8 @@ A custom [Home Assistant](https://www.home-assistant.io/) integration that provi
 
 This is an unofficial integration. It is not affiliated with or endorsed by National Grid, and National Grid's name and logo belong to their owners.
 
+<!-- ha-marketplace:exclude-start -->
+
 ## Quick Install
 
 Requires **Home Assistant 2026.11.0 or later**. Two buttons, in order:
@@ -21,6 +23,7 @@ Requires **Home Assistant 2026.11.0 or later**. Two buttons, in order:
 2. [![Open your Home Assistant instance and start setting up a new integration.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=national_grid_us) Set it up with your National Grid login.
 
 The buttons open your own Home Assistant. The first time, [My Home Assistant](https://my.home-assistant.io/) asks for your instance address. Steps without the buttons are under [Installation](#installation).
+<!-- ha-marketplace:exclude-end -->
 
 ## Features
 
@@ -46,6 +49,8 @@ The buttons open your own Home Assistant. The first time, [My Home Assistant](ht
 
 > **Gas is now reported in therms, not CCF.** Requires **Home Assistant 2026.11.0 or later**, because the Energy dashboard shows a therm gas source in therms only from the 2026.11 frontend. National Grid's own API has always reported gas usage in therms (`totalTherms`, `usageType: THERMS`); this integration previously mislabeled it as CCF because Home Assistant had no native therm unit. The underlying numbers are unchanged, only the unit label and device class (now `energy`, not `gas`). On the first startup after upgrading, existing CCF-labeled gas statistics are relabeled as therms in place, so their history and your Energy dashboard setup are kept.
 
+<!-- ha-marketplace:exclude-start -->
+
 ### Marketplace (Recommended)
 
 HACS is built into Home Assistant 2026.11 as the **Marketplace**, so there is nothing separate to install. If you already used HACS, your installed projects and custom repositories carried over when you updated.
@@ -64,11 +69,13 @@ Releases are published as GitHub releases, so you can also pick an earlier versi
 2. Copy the `national_grid_us` folder into your Home Assistant `config/custom_components/` directory.
 3. Restart Home Assistant.
 
+<!-- ha-marketplace:exclude-end -->
+
 ## Configuration
 
 Configuration is done entirely through the Home Assistant UI.
 
-1. Select the setup button above, or go to **Settings > Devices & Services > Add Integration**.
+1. Open **Settings > Devices & Services > Add Integration**, or use [this link](https://my.home-assistant.io/redirect/config_flow_start/?domain=national_grid_us) to start the setup directly.
 2. Search for **National Grid**.
 3. Enter your National Grid account **username** and **password**.
 4. Select which billing accounts to monitor from the list of accounts linked to your login.
@@ -229,7 +236,7 @@ Statistics IDs include the account ID and service point to ensure uniqueness acr
 The Energy dashboard can't apply a static or entity price to external statistics, so each smart-meter consumption series gets a matching `_cost` series. Each hour's usage is multiplied by the blended rate of the bill whose billing period covers it (total charges ÷ billed usage). Hours after your newest bill are priced at the blended rate of your last three bills (the same figure as the **Avg Cost per Unit** sensor) and are repriced once their bill arrives: every refresh rewrites the last 75 days.
 
 - This is a blended rate, not a tariff model. Fixed charges are spread across every kWh or therm, so hourly values are estimates; each billing period's total matches the bill.
-- Return to grid / solar is not priced.
+- Return to grid / solar is not priced, and meters that export to the grid (net-metered solar) get no cost series at all: their billed kWh may be net of export, which would make the rate far too high.
 - Cost is skipped for an account with more than one smart meter of the same fuel, since National Grid reports bill history per account.
 - No cost series is created until at least one bill is available.
 

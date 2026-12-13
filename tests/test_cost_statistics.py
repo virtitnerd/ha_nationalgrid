@@ -12,6 +12,7 @@ from homeassistant.components.recorder.statistics import (
     get_last_statistics,
     get_metadata,
 )
+from homeassistant.components.recorder.tasks import SynchronizeTask
 from pytest_homeassistant.components.recorder.common import (
     async_wait_recording_done,
 )
@@ -23,6 +24,7 @@ from custom_components.national_grid_us.coordinator import (
 from custom_components.national_grid_us.statistics import (
     Bill,
     RateTable,
+    _async_wait_for_recorder,
     _bills_from_history,
     async_import_all_statistics,
     async_import_cost_statistics,
@@ -312,12 +314,17 @@ def _data(meters: dict, **kwargs) -> NationalGridCoordinatorData:
     )
 
 
+WAIT = f"{STATS}._async_wait_for_recorder"
+
+
+@patch(WAIT, new_callable=AsyncMock)
 @patch(f"{STATS}.async_import_cost_statistics", new_callable=AsyncMock)
 @patch(f"{STATS}.get_instance")
-async def test_import_all_prices_ami_series(mock_get_instance, mock_cost, hass) -> None:
+async def test_import_all_prices_ami_series(
+    mock_get_instance, mock_cost, mock_wait, hass
+) -> None:
     """Hourly electric, interval electric and hourly gas series are priced."""
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
-    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     coordinator = MagicMock()
     coordinator.data = _data(
         {"e": _meter("sp1", "Electric"), "g": _meter("sp2", "Gas")},
@@ -326,9 +333,9 @@ async def test_import_all_prices_ami_series(mock_get_instance, mock_cost, hass) 
     )
 
     await async_import_all_statistics(hass, coordinator)
-    await hass.async_block_till_done(wait_background_tasks=True)
 
-    mock_get_instance.return_value.async_block_till_done.assert_awaited_once()
+    # Priced within the import itself, after waiting for the recorder once
+    mock_wait.assert_awaited_once()
     calls = {
         c.kwargs["usage_statistic_id"]: c.kwargs for c in mock_cost.await_args_list
     }
@@ -350,14 +357,14 @@ async def test_import_all_prices_ami_series(mock_get_instance, mock_cost, hass) 
     assert gas["bills"] == [Bill(date(2026, 7, 10), date(2026, 8, 9), 30.0, 20.0)]
 
 
+@patch(WAIT, new_callable=AsyncMock)
 @patch(f"{STATS}.async_import_cost_statistics", new_callable=AsyncMock)
 @patch(f"{STATS}.get_instance")
 async def test_import_all_skips_cost_for_multiple_ami_meters(
-    mock_get_instance, mock_cost, hass, caplog
+    mock_get_instance, mock_cost, mock_wait, hass, caplog
 ) -> None:
     """Two AMI meters of one fuel on an account get one warning and no cost."""
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
-    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     coordinator = MagicMock()
     coordinator.data = _data(
         {
@@ -368,19 +375,20 @@ async def test_import_all_skips_cost_for_multiple_ami_meters(
     )
 
     await async_import_all_statistics(hass, coordinator)
-    await hass.async_block_till_done(wait_background_tasks=True)
 
     assert caplog.text.count("skipping cost statistics") == 1
     assert "2 Electric meters with AMI" in caplog.text
     assert [c.kwargs["usage_statistic_id"] for c in mock_cost.await_args_list] == [
         "national_grid_us:acct1_sp3_gas_hourly_usage"
     ]
+    mock_wait.assert_awaited_once()
 
 
+@patch(WAIT, new_callable=AsyncMock)
 @patch(f"{STATS}.async_import_cost_statistics", new_callable=AsyncMock)
 @patch(f"{STATS}.get_instance")
 async def test_import_all_skips_cost_without_bills(
-    mock_get_instance, mock_cost, hass
+    mock_get_instance, mock_cost, mock_wait, hass
 ) -> None:
     """Without bill history there is nothing to price or wait for."""
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
@@ -389,9 +397,112 @@ async def test_import_all_skips_cost_without_bills(
     coordinator.data.electric_bill_history = {}
 
     await async_import_all_statistics(hass, coordinator)
-    await hass.async_block_till_done(wait_background_tasks=True)
 
     mock_cost.assert_not_awaited()
+    mock_wait.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("ami", "interval", "has_return_series"),
+    [
+        ([{"date": "2026-11-01T12:00:00.000Z", "quantity": -0.5}], [], False),
+        ([], [{"startTime": "2026-11-01T12:00:00+00:00", "value": -0.5}], False),
+        ([], [], True),
+    ],
+    ids=["ami-export", "interval-export", "return-series-in-recorder"],
+)
+@patch(WAIT, new_callable=AsyncMock)
+@patch(f"{STATS}.async_import_cost_statistics", new_callable=AsyncMock)
+@patch(f"{STATS}.get_instance")
+async def test_import_all_skips_cost_for_net_metered_meter(  # noqa: PLR0913
+    mock_get_instance,
+    mock_cost,
+    mock_wait,
+    hass,
+    caplog,
+    ami,
+    interval,
+    has_return_series,
+) -> None:
+    """A meter that exports gets no cost series, and one warning across runs."""
+    mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
+    coordinator = MagicMock()
+    coordinator.data = _data(
+        {"e": _meter("sp1", "Electric"), "g": _meter("sp2", "Gas")},
+        interval_reads={"e": interval},
+    )
+    coordinator.data.ami_usages["e"] = ami
+
+    with patch(
+        f"{STATS}._get_last_statistic_start",
+        AsyncMock(return_value=1789920000.0 if has_return_series else 0.0),
+    ):
+        for _ in range(2):
+            await async_import_all_statistics(hass, coordinator)
+
+    priced = {c.kwargs["usage_statistic_id"] for c in mock_cost.await_args_list}
+    assert priced == {"national_grid_us:acct1_sp2_gas_hourly_usage"}
+    assert mock_wait.await_count == 2  # once per run, for the gas series
+    assert caplog.text.count("exports to the grid") == 1
+
+
+@patch(WAIT, new_callable=AsyncMock)
+@patch(f"{STATS}.get_instance")
+async def test_one_failed_cost_series_does_not_stop_the_rest(
+    mock_get_instance, mock_wait, hass, caplog
+) -> None:
+    """An error pricing one series is logged and the next series still runs."""
+    mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
+    coordinator = MagicMock()
+    coordinator.data = _data({"e": _meter("sp1", "Electric")}, interval_reads={"e": []})
+
+    with patch(
+        f"{STATS}.async_import_cost_statistics",
+        AsyncMock(side_effect=[RuntimeError("boom"), None]),
+    ) as mock_cost:
+        await async_import_all_statistics(hass, coordinator)
+
+    assert mock_cost.await_count == 2
+    mock_wait.assert_awaited_once()
+    assert (
+        "Cost statistics import failed for "
+        "national_grid_us:acct1_sp1_electric_hourly_usage" in caplog.text
+    )
+
+
+@patch(f"{STATS}.async_add_external_statistics")
+@patch(f"{STATS}.get_instance")
+async def test_unchanged_cost_series_is_not_rewritten(
+    mock_get_instance, mock_add_stats, hass
+) -> None:
+    """Like the other series, identical cost rows are not written again."""
+    mock_get_instance.return_value.async_add_executor_job = AsyncMock(
+        return_value=_change_rows((datetime(2026, 7, 20, 16, tzinfo=UTC), 1.0))
+    )
+    for _ in range(2):
+        await async_import_cost_statistics(
+            hass,
+            usage_statistic_id=USAGE_ID,
+            name="Cost",
+            bills=BILLS,
+            full_refresh=True,
+        )
+    assert mock_add_stats.call_count == 1
+
+
+async def test_wait_for_recorder_queues_a_synchronize_task(hass) -> None:
+    """The wait ends only when the recorder reaches the task queued for it."""
+    with patch(f"{STATS}.get_instance") as mock_get_instance:
+        waiter = hass.async_create_task(_async_wait_for_recorder(hass))
+        await asyncio.sleep(0)
+        (task,), _ = mock_get_instance.return_value.queue_task.call_args
+        assert isinstance(task, SynchronizeTask)
+        assert not waiter.done()
+
+        # What the recorder thread does once it gets to the task
+        task.run(MagicMock(hass=hass))
+        async with asyncio.timeout(5):
+            await waiter
 
 
 # --- Real recorder --------------------------------------------------------------
@@ -425,7 +536,6 @@ async def test_cost_series_matches_recorded_usage(hass) -> None:
     # Run twice: rewriting the series must not double count
     for _ in range(2):
         await async_import_all_statistics(hass, coordinator)
-        await hass.async_block_till_done(wait_background_tasks=True)
         coordinator.data.is_first_refresh = False
     await async_wait_recording_done(hass)
 
@@ -441,68 +551,51 @@ async def test_cost_series_matches_recorded_usage(hass) -> None:
     assert last[COST_ID][0]["sum"] == pytest.approx(1.40)
 
 
-@patch(f"{STATS}.async_import_cost_statistics", new_callable=AsyncMock)
-@patch(f"{STATS}.get_instance")
-async def test_cost_wait_does_not_block_startup(
-    mock_get_instance, mock_cost, hass
-) -> None:
-    """The statistics import never waits on the recorder inside a tracked task.
+async def test_waiting_for_recorder_does_not_hold_up_startup(hass) -> None:
+    """Setup and startup finish while the cost step waits on the recorder.
 
-    During startup the recorder holds its queue until Home Assistant has
-    started, while startup waits for every tracked task. The recorder wait is
-    modeled as a future that only resolves once "started".
+    During startup the recorder only processes its queue once Home Assistant
+    has started, and startup waits for every tracked task. The statistics
+    import, which now waits on the recorder for cost, must stay a config entry
+    background task or every restart stalls until the startup timeout.
     """
-    recorder_committed = hass.loop.create_future()
-    mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
+    from pytest_homeassistant.common import MockConfigEntry
 
-    async def wait_for_commit() -> None:
-        await asyncio.shield(recorder_committed)
+    from custom_components.national_grid_us.const import (
+        CONF_SELECTED_ACCOUNTS,
+        DOMAIN,
+    )
 
-    mock_get_instance.return_value.async_block_till_done = wait_for_commit
-    coordinator = MagicMock()
-    coordinator.data = _data({"e": _meter("sp1", "Electric")}, is_first_refresh=True)
+    from .conftest import MOCK_ACCOUNT_ID, MOCK_PASSWORD, MOCK_USERNAME
+    from .test_init import PATCH_CLIENT, PATCH_SESSION, _make_api_mock
 
-    # Started the way __init__.py starts it: a tracked task
-    hass.async_create_task(async_import_all_statistics(hass, coordinator))
-    # What bootstrap waits on before marking startup complete
-    async with asyncio.timeout(5):
-        await hass.async_block_till_done()
-    mock_cost.assert_not_awaited()
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title=MOCK_USERNAME,
+        data={
+            "username": MOCK_USERNAME,
+            "password": MOCK_PASSWORD,
+            CONF_SELECTED_ACCOUNTS: [MOCK_ACCOUNT_ID],
+        },
+    )
+    entry.add_to_hass(hass)
+    waiting = asyncio.Event()
 
-    # Once started, the recorder commits and the cost import runs
-    recorder_committed.set_result(None)
-    await coordinator.cost_task
-    assert mock_cost.await_count == 1
-    assert mock_cost.await_args.kwargs["full_refresh"] is True
+    async def recorder_not_started(_hass) -> None:
+        waiting.set()
+        await asyncio.Event().wait()  # Never resolves, as before startup ends
 
-
-async def test_cost_runs_are_serialized(hass) -> None:
-    """Overlapping refreshes write cost series one run at a time."""
-    from custom_components.national_grid_us import statistics
-
-    order: list[str] = []
-    gate = hass.loop.create_future()
-
-    async def fake_import(_hass, *, full_refresh, **_kw):
-        order.append(f"start {full_refresh}")
-        if full_refresh:
-            await gate
-        order.append(f"end {full_refresh}")
-
-    job = [(USAGE_ID, "Cost", BILLS, False)]
     with (
-        patch(f"{STATS}.get_instance") as mock_get_instance,
-        patch(f"{STATS}.async_import_cost_statistics", side_effect=fake_import),
+        patch(PATCH_CLIENT, return_value=_make_api_mock()),
+        patch(PATCH_SESSION),
+        patch(WAIT, side_effect=recorder_not_started),
+        # The mock service point ("SP001") is not a valid statistic ID; this
+        # test is about scheduling, not what gets written.
+        patch(f"{STATS}.async_add_external_statistics"),
     ):
-        mock_get_instance.return_value.async_block_till_done = AsyncMock()
-        first = hass.async_create_background_task(
-            statistics._async_run_cost_jobs(hass, job, full_refresh=True), "first"
-        )
-        second = hass.async_create_background_task(
-            statistics._async_run_cost_jobs(hass, job, full_refresh=False), "second"
-        )
-        await asyncio.sleep(0)
-        gate.set_result(None)
-        await asyncio.gather(first, second)
-
-    assert order == ["start True", "end True", "start False", "end False"]
+        await hass.config_entries.async_setup(entry.entry_id)
+        async with asyncio.timeout(5):
+            await waiting.wait()
+            # What startup waits on before it completes
+            await hass.async_block_till_done()
+        assert await hass.config_entries.async_unload(entry.entry_id)

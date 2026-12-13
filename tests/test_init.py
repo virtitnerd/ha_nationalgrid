@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -10,6 +9,7 @@ import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
 from py_nationalgrid.exceptions import InvalidAuthError
 from pytest_homeassistant.common import MockConfigEntry
 
@@ -24,6 +24,8 @@ from .conftest import (
     _mock_billing_account,
     _mock_bills,
     _mock_costs,
+    _mock_electric_bill_history,
+    _mock_gas_bill_history,
     _mock_interval_reads,
     _mock_usages,
 )
@@ -56,6 +58,8 @@ def config_entry(hass: HomeAssistant):
 def _make_api_mock() -> AsyncMock:
     """Create a mock aionatgrid client."""
     api = AsyncMock()
+    api.export_auth_state = MagicMock(return_value={"version": 1})
+    api.restore_auth_state = AsyncMock(return_value=False)
     api.get_billing_account = AsyncMock(return_value=_mock_billing_account())
     api.get_energy_usages = AsyncMock(return_value=_mock_usages())
     api.get_energy_usage_costs = AsyncMock(return_value=_mock_costs())
@@ -64,6 +68,10 @@ def _make_api_mock() -> AsyncMock:
     api.get_interval_reads = AsyncMock(return_value=_mock_interval_reads())
     api.get_linked_accounts = AsyncMock(return_value=_mock_account_links())
     api.get_bills = AsyncMock(return_value=_mock_bills())
+    api.get_electric_bill_history = AsyncMock(
+        return_value=_mock_electric_bill_history()
+    )
+    api.get_gas_bill_history = AsyncMock(return_value=_mock_gas_bill_history())
     return api
 
 
@@ -171,40 +179,6 @@ async def test_force_refresh_service_triggers_coordinator(
 
     # One import per service call: the update listener's, which the service awaits
     assert mock_stats.call_count == 1
-
-
-async def test_force_refresh_service_waits_for_cost_import(
-    hass: HomeAssistant, config_entry
-) -> None:
-    """The service returns only after the background cost import finishes."""
-    cost_done = hass.loop.create_future()
-
-    async def finish_cost() -> None:
-        await cost_done
-
-    async def import_stats(_hass, coordinator) -> None:
-        coordinator.cost_task = hass.async_create_background_task(finish_cost(), "cost")
-
-    with (
-        patch(PATCH_CLIENT, return_value=_make_api_mock()),
-        patch(PATCH_SESSION),
-        patch(PATCH_STATISTICS, side_effect=import_stats),
-    ):
-        await hass.config_entries.async_setup(config_entry.entry_id)
-        # Not waiting on background tasks: the cost task is held until below
-        await hass.async_block_till_done()
-
-        from custom_components.national_grid_us.const import DOMAIN
-
-        call = hass.async_create_task(
-            hass.services.async_call(DOMAIN, "force_full_refresh", {}, blocking=True)
-        )
-        for _ in range(20):
-            await asyncio.sleep(0)
-        assert not call.done()
-
-        cost_done.set_result(None)
-        await call
 
 
 async def test_force_refresh_service_with_specific_entry_id(
@@ -417,10 +391,21 @@ async def test_async_migrate_entry_v1_to_v2(hass: HomeAssistant) -> None:
     )
     entry.add_to_hass(hass)
 
-    result = await async_migrate_entry(hass, entry)
+    with (
+        patch(
+            "custom_components.national_grid_us._async_migrate_statistics_v1_to_v2"
+        ) as mock_rename,
+        patch(
+            "custom_components.national_grid_us._async_migrate_gas_ccf_to_therm"
+        ) as mock_relabel,
+    ):
+        result = await async_migrate_entry(hass, entry)
 
     assert result is True
     assert entry.version == 2
+    assert entry.minor_version == 2
+    mock_rename.assert_awaited_once_with(hass)
+    mock_relabel.assert_awaited_once_with(hass)
 
 
 async def test_async_migrate_entry_unknown_version(hass: HomeAssistant) -> None:
@@ -471,15 +456,15 @@ async def test_setup_entry_db_error(hass: HomeAssistant) -> None:
 
 
 async def test_setup_entry_runs_statistics_rename(hass: HomeAssistant) -> None:
-    """Test async_setup_entry runs the statistics migrations on startup.
+    """Test upgrading a 2.1 entry runs the statistics migrations once.
 
     Covers both the old national_grid -> national_grid_us rename (3 DELETEs +
     1 UPDATE) and the gas CCF -> therm relabel (1 SELECT of stale ids, then
     the recorder's metadata update), for 5 execute calls across the two
     migrations' own sessions.
     """
-    # Use version=2 so async_migrate_entry is NOT triggered; only
-    # async_setup_entry's two migrations run.
+    # A 2.1 entry (minor version defaults to 1) is migrated to 2.2, which runs
+    # both migrations.
     entry = MockConfigEntry(
         domain=DOMAIN,
         title=MOCK_USERNAME,
@@ -522,6 +507,7 @@ async def test_setup_entry_runs_statistics_rename(hass: HomeAssistant) -> None:
         await hass.async_block_till_done()
 
     assert entry.state is ConfigEntryState.LOADED
+    assert entry.minor_version == 2
     # v1->v2 rename: 3 DELETEs + 1 UPDATE. Gas CCF->therm cleanup: 1 SELECT.
     assert session.execute.call_count == 5
     assert session.commit.call_count == 1
@@ -533,6 +519,36 @@ async def test_setup_entry_runs_statistics_rename(hass: HomeAssistant) -> None:
         new_unit_class="energy",
         new_unit_of_measurement="thm",
     )
+
+
+async def test_setup_entry_skips_migrations_when_current(hass: HomeAssistant) -> None:
+    """Test a 2.2 entry starts without running the statistics migrations."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title=MOCK_USERNAME,
+        version=2,
+        minor_version=2,
+        data={
+            CONF_USERNAME: MOCK_USERNAME,
+            CONF_PASSWORD: MOCK_PASSWORD,
+            CONF_SELECTED_ACCOUNTS: [MOCK_ACCOUNT_ID],
+        },
+    )
+    entry.add_to_hass(hass)
+
+    with (
+        patch(PATCH_CLIENT, return_value=_make_api_mock()),
+        patch(PATCH_SESSION),
+        patch(PATCH_STATISTICS, new_callable=AsyncMock),
+        patch(
+            "custom_components.national_grid_us.recorder_get_instance"
+        ) as mock_get_instance,
+    ):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    mock_get_instance.assert_not_called()
 
 
 async def test_warn_if_old_component_present(
@@ -582,3 +598,95 @@ async def test_no_warn_without_old_component(
         await hass.async_block_till_done()
 
     mock_pn.assert_not_called()
+
+
+def _store_entry(entry_id: str, data: dict) -> dict:
+    """Return the on-disk form of the coordinator's store."""
+    return {
+        "version": 1,
+        "minor_version": 1,
+        "key": f"{DOMAIN}.{entry_id}",
+        "data": data,
+    }
+
+
+async def test_restart_without_cache_catches_up_in_background(
+    hass: HomeAssistant, config_entry, hass_storage: dict
+) -> None:
+    """Test setup skips the billing fetch, which then runs in the background."""
+    hass_storage[f"{DOMAIN}.{config_entry.entry_id}"] = _store_entry(
+        config_entry.entry_id, {"initial_import_done": True}
+    )
+    api = _make_api_mock()
+
+    with (
+        patch(PATCH_CLIENT, return_value=api),
+        patch(PATCH_SESSION),
+        patch(PATCH_STATISTICS, new_callable=AsyncMock),
+    ):
+        await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert config_entry.state is ConfigEntryState.LOADED
+    # Only the background catch-up refresh fetched billing data.
+    api.get_energy_usages.assert_called_once()
+    assert config_entry.runtime_data.data.usages
+
+
+async def test_restart_with_current_cache_skips_catch_up(
+    hass: HomeAssistant, config_entry, hass_storage: dict
+) -> None:
+    """Test a restart with a current cache makes no billing calls at all."""
+    hass_storage[f"{DOMAIN}.{config_entry.entry_id}"] = _store_entry(
+        config_entry.entry_id,
+        {
+            "initial_import_done": True,
+            "billing_cache": {
+                "fetched_at": dt_util.utcnow().isoformat(),
+                "usages": {MOCK_ACCOUNT_ID: _mock_usages()},
+            },
+        },
+    )
+    api = _make_api_mock()
+
+    with (
+        patch(PATCH_CLIENT, return_value=api),
+        patch(PATCH_SESSION),
+        patch(PATCH_STATISTICS, new_callable=AsyncMock),
+    ):
+        await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert config_entry.state is ConfigEntryState.LOADED
+    api.get_energy_usages.assert_not_called()
+    assert config_entry.runtime_data.data.usages == {MOCK_ACCOUNT_ID: _mock_usages()}
+
+
+async def test_remove_entry_deletes_saved_sign_in_and_cache(
+    hass: HomeAssistant, config_entry, hass_storage: dict
+) -> None:
+    """Test removing an entry deletes its sign-in and cache stores."""
+    auth_key = f"{DOMAIN}.{config_entry.entry_id}.auth"
+    data_key = f"{DOMAIN}.{config_entry.entry_id}"
+    hass_storage[auth_key] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": auth_key,
+        "data": {"username": MOCK_USERNAME, "state": {}},
+    }
+    hass_storage[data_key] = _store_entry(
+        config_entry.entry_id, {"initial_import_done": True}
+    )
+
+    with (
+        patch(PATCH_CLIENT, return_value=_make_api_mock()),
+        patch(PATCH_SESSION),
+        patch(PATCH_STATISTICS, new_callable=AsyncMock),
+    ):
+        await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        await hass.config_entries.async_remove(config_entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert auth_key not in hass_storage
+    assert data_key not in hass_storage

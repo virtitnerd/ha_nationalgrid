@@ -26,11 +26,16 @@ from homeassistant.const import (
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_track_time_change
+from homeassistant.helpers.storage import Store
 from homeassistant.util.unit_conversion import EnergyConverter
 from sqlalchemy import text as sa_text
 
 from .const import _LOGGER, DOMAIN
-from .coordinator import NationalGridDataUpdateCoordinator
+from .coordinator import (
+    DAILY_REFRESH_MINUTE,
+    NationalGridDataUpdateCoordinator,
+    auth_store,
+)
 from .statistics import async_import_all_statistics
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -62,15 +67,25 @@ async def async_migrate_entry(
     config_entry: NationalGridConfigEntry,
 ) -> bool:
     """Migrate config entry to a newer version."""
-    _LOGGER.debug("Migrating config entry from version %s", config_entry.version)
+    _LOGGER.debug(
+        "Migrating config entry from version %s.%s",
+        config_entry.version,
+        config_entry.minor_version,
+    )
 
-    if config_entry.version == 1:
-        hass.config_entries.async_update_entry(config_entry, version=2)
-        _LOGGER.info("Migrated National Grid US config entry to version 2")
-        return True
+    if config_entry.version > 2:  # noqa: PLR2004
+        _LOGGER.error("Unknown config entry version: %s", config_entry.version)
+        return False
 
-    _LOGGER.error("Unknown config entry version: %s", config_entry.version)
-    return False
+    if config_entry.version == 1 or config_entry.minor_version < 2:  # noqa: PLR2004
+        # One-time statistics fixes, run when upgrading from an older release:
+        # the national_grid rename and the CCF to therm relabel.
+        await _async_migrate_statistics_v1_to_v2(hass)
+        await _async_migrate_gas_ccf_to_therm(hass)
+        hass.config_entries.async_update_entry(config_entry, version=2, minor_version=2)
+        _LOGGER.info("Migrated National Grid US config entry to version 2.2")
+
+    return True
 
 
 async def _async_migrate_statistics_v1_to_v2(hass: HomeAssistant) -> None:
@@ -227,19 +242,19 @@ async def async_setup_entry(
 
     await coordinator.async_config_entry_first_refresh()
 
-    # Rename any statistics left over from the old `national_grid` domain.
-    # This is idempotent — zero rows affected after the first run.
-    await _async_migrate_statistics_v1_to_v2(hass)
+    # Statistics imports run as background tasks: writing years of 15-min AMI
+    # data can take tens of seconds, and neither setup nor Home Assistant's
+    # startup should wait for it. The lock keeps imports from interleaving.
+    async def _async_import_statistics() -> None:
+        async with coordinator.import_lock:
+            await async_import_all_statistics(hass, coordinator)
 
-    # Relabel gas statistics still marked CCF as therms (history is kept).
-    # This is idempotent — zero rows affected after the first run.
-    await _async_migrate_gas_ccf_to_therm(hass)
+    def _start_import() -> None:
+        coordinator.import_task = entry.async_create_background_task(
+            hass, _async_import_statistics(), f"{DOMAIN} statistics import"
+        )
 
-    # Run the initial statistics import in the background so setup returns
-    # immediately after the coordinator data is fetched.  Writing potentially
-    # years of 15-min AMI data to the recorder can take tens of seconds and
-    # would otherwise block the config-flow UI until it finishes.
-    hass.async_create_task(async_import_all_statistics(hass, coordinator))
+    _start_import()
 
     # Pre-register Account devices so via_device_id links resolve correctly when
     # Meter entities from other platforms (binary_sensor, button) are registered.
@@ -257,12 +272,17 @@ async def async_setup_entry(
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     # Re-import statistics on each coordinator update.
-    def _on_update() -> None:
-        coordinator.import_task = hass.async_create_task(
-            async_import_all_statistics(hass, coordinator)
-        )
+    entry.async_on_unload(coordinator.async_add_listener(_start_import))
 
-    entry.async_on_unload(coordinator.async_add_listener(_on_update))
+    # The startup refresh reused cached billing data; if that cache missed a
+    # daily refresh, catch up without holding up setup.
+    if coordinator.needs_full_refresh:
+        coordinator.needs_full_refresh = False
+        entry.async_create_background_task(
+            hass,
+            coordinator.async_refresh_full_with_clear(),
+            f"{DOMAIN} catch-up refresh",
+        )
 
     # Schedule updates at the 18th minute of every hour
     # - At 00:18 (midnight): Full refresh to sync with new Hourly data
@@ -289,7 +309,7 @@ async def async_setup_entry(
     cancel_scheduled = async_track_time_change(
         hass,
         _scheduled_refresh,
-        minute=18,
+        minute=DAILY_REFRESH_MINUTE,
         second=0,
     )
     entry.async_on_unload(cancel_scheduled)
@@ -339,10 +359,6 @@ async def _async_setup_services(hass: HomeAssistant) -> None:
             # The update listener already started the import; wait for it
             if coordinator.import_task is not None:
                 await coordinator.import_task
-            # Cost statistics are priced in a background task it starts
-            cost_task = coordinator.cost_task
-            if cost_task is not None and not cost_task.done():
-                await cost_task
 
             _LOGGER.info(
                 "Force full refresh completed for account: %s",
@@ -370,3 +386,12 @@ async def async_unload_entry(
     ):
         hass.services.async_remove(DOMAIN, SERVICE_FORCE_REFRESH)
     return unload_ok
+
+
+async def async_remove_entry(
+    hass: HomeAssistant,
+    entry: NationalGridConfigEntry,
+) -> None:
+    """Delete the entry's saved sign-in and cached data when it is removed."""
+    await auth_store(hass, entry.entry_id).async_remove()
+    await Store(hass, 1, f"{DOMAIN}.{entry.entry_id}").async_remove()

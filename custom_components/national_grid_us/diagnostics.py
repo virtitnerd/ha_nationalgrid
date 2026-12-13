@@ -20,6 +20,11 @@ _REDACT = {
     "premiseNumber",
     "serviceAddress",
     "serviceAddressCompressed",
+    # Never part of the output today; redacted in case a sign-in ever is.
+    "access_token",
+    "id_token",
+    "cookies",
+    "auth_state",
 }
 
 

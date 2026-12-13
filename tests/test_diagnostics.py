@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
@@ -23,6 +23,8 @@ from .conftest import (
     _mock_billing_account,
     _mock_bills,
     _mock_costs,
+    _mock_electric_bill_history,
+    _mock_gas_bill_history,
     _mock_interval_reads,
     _mock_usages,
 )
@@ -52,6 +54,8 @@ def config_entry(hass: HomeAssistant):
 
 def _make_api_mock() -> AsyncMock:
     api = AsyncMock()
+    api.export_auth_state = MagicMock(return_value={"version": 1})
+    api.restore_auth_state = AsyncMock(return_value=False)
     api.get_billing_account = AsyncMock(return_value=_mock_billing_account())
     api.get_energy_usages = AsyncMock(return_value=_mock_usages())
     api.get_energy_usage_costs = AsyncMock(return_value=_mock_costs())
@@ -60,6 +64,10 @@ def _make_api_mock() -> AsyncMock:
     api.get_interval_reads = AsyncMock(return_value=_mock_interval_reads())
     api.get_linked_accounts = AsyncMock(return_value=_mock_account_links())
     api.get_bills = AsyncMock(return_value=_mock_bills())
+    api.get_electric_bill_history = AsyncMock(
+        return_value=_mock_electric_bill_history()
+    )
+    api.get_gas_bill_history = AsyncMock(return_value=_mock_gas_bill_history())
     return api
 
 

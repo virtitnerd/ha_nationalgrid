@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import UpdateFailed
+from homeassistant.util import dt as dt_util
 from py_nationalgrid.exceptions import (
     CannotConnectError,
     InvalidAuthError,
@@ -22,6 +25,7 @@ from custom_components.national_grid_us.const import (
     DOMAIN,
 )
 from custom_components.national_grid_us.coordinator import (
+    _MAX_CONCURRENT_REQUESTS,
     NationalGridDataUpdateCoordinator,
 )
 
@@ -69,6 +73,8 @@ def _make_coordinator(
 def _make_api() -> AsyncMock:
     """Create a mock py_nationalgrid client."""
     api = AsyncMock()
+    api.export_auth_state = MagicMock(return_value={"version": 1})
+    api.restore_auth_state = AsyncMock(return_value=False)
     api.get_billing_account = AsyncMock(return_value=_mock_billing_account())
     api.get_energy_usages = AsyncMock(return_value=_mock_usages())
     api.get_energy_usage_costs = AsyncMock(return_value=_mock_costs())
@@ -312,6 +318,7 @@ async def test_fetch_ami_error_incremental_pass2_still_runs(
     )
     coordinator = _make_coordinator(hass, api)
     coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
 
     with caplog.at_level(logging.DEBUG):
         data = await coordinator._async_update_data()
@@ -633,7 +640,7 @@ async def test_async_refresh_interval_only_sets_and_clears_mode(
 
     original_fetch = coordinator._fetch_all_data
 
-    async def _capture_mode() -> object:
+    async def _capture_mode(**_kwargs: object) -> object:
         nonlocal mode_during_refresh
         mode_during_refresh = coordinator._interval_only_mode
         return await original_fetch()
@@ -652,6 +659,7 @@ async def test_async_refresh_interval_only_skips_ami_fetch(
     api = _make_api()
     coordinator = _make_coordinator(hass, api)
     coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
     await coordinator.async_refresh_interval_only()
 
     api.get_ami_energy_usages.assert_not_called()
@@ -664,6 +672,7 @@ async def test_async_refresh_interval_only_fetches_interval_reads(
     api = _make_api()
     coordinator = _make_coordinator(hass, api)
     coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
     await coordinator.async_refresh_interval_only()
 
     api.get_interval_reads.assert_called()
@@ -684,7 +693,7 @@ async def test_async_refresh_full_with_clear_sets_and_clears_mode(
 
     original_fetch = coordinator._fetch_all_data
 
-    async def _capture_mode() -> object:
+    async def _capture_mode(**_kwargs: object) -> object:
         nonlocal mode_during_refresh
         mode_during_refresh = coordinator._is_midnight_refresh
         return await original_fetch()
@@ -736,7 +745,7 @@ async def test_reset_to_first_refresh_sets_flag(
     """Test reset_to_first_refresh sets _is_first_refresh back to True."""
     mock_store = AsyncMock()
     mock_store.async_load = AsyncMock(return_value={"initial_import_done": True})
-    mock_store.async_save = AsyncMock()
+    mock_store.async_delay_save = MagicMock()
     mock_store_cls.return_value = mock_store
 
     api = _make_api()
@@ -746,6 +755,8 @@ async def test_reset_to_first_refresh_sets_flag(
 
     coordinator.reset_to_first_refresh()
     assert coordinator._is_first_refresh is True
+    saved = mock_store.async_delay_save.call_args.args[0]()
+    assert saved["initial_import_done"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -785,6 +796,7 @@ async def test_incremental_full_refresh_uses_7_day_window(
     api = _make_api()
     coordinator = _make_coordinator(hass, api)
     coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
 
     await coordinator._async_update_data()
 
@@ -845,6 +857,7 @@ async def test_interval_reads_skips_gas_meter(hass: HomeAssistant) -> None:
     api.get_billing_account = AsyncMock(return_value=gas_billing)
     coordinator = _make_coordinator(hass, api)
     coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
 
     await coordinator._async_update_data()
 
@@ -861,6 +874,7 @@ async def test_interval_reads_log_without_starttime(
     api.get_interval_reads = AsyncMock(return_value=[{"value": 0.5}])
     coordinator = _make_coordinator(hass, api)
     coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
 
     with caplog.at_level(logging.DEBUG):
         await coordinator._async_update_data()
@@ -891,6 +905,7 @@ async def test_ami_fetch_skips_meter_with_no_service_point(
     api.get_billing_account = AsyncMock(return_value=billing)
     coordinator = _make_coordinator(hass, api)
     coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
 
     await coordinator._async_update_data()
 
@@ -906,6 +921,7 @@ async def test_interval_reads_empty_response(
     api.get_interval_reads = AsyncMock(return_value=[])
     coordinator = _make_coordinator(hass, api)
     coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
 
     with caplog.at_level(logging.DEBUG):
         await coordinator._async_update_data()
@@ -921,6 +937,7 @@ async def test_interval_reads_exception_is_logged(
     api.get_interval_reads = AsyncMock(side_effect=CannotConnectError("timeout"))
     coordinator = _make_coordinator(hass, api)
     coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
 
     with caplog.at_level(logging.DEBUG):
         await coordinator._async_update_data()
@@ -935,6 +952,7 @@ async def test_interval_reads_widens_window_when_ami_behind(
     api = _make_api()
     coordinator = _make_coordinator(hass, api)
     coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
 
     old_ami_hour = datetime.now(tz=UTC) - timedelta(days=3)
     with patch(
@@ -961,6 +979,7 @@ async def test_interval_reads_narrows_window_when_ami_is_current(
     api = _make_api()
     coordinator = _make_coordinator(hass, api)
     coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
 
     recent_ami_hour = datetime.now(tz=UTC) - timedelta(hours=2)
     with patch(
@@ -985,6 +1004,7 @@ async def test_interval_reads_window_capped_at_max_lookback(
     api = _make_api()
     coordinator = _make_coordinator(hass, api)
     coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
 
     very_old_ami_hour = datetime.now(tz=UTC) - timedelta(days=30)
     with patch(
@@ -1009,6 +1029,7 @@ async def test_interval_reads_widened_window_falls_back_on_error(
     )
     coordinator = _make_coordinator(hass, api)
     coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
 
     old_ami_hour = datetime.now(tz=UTC) - timedelta(days=3)
     with (
@@ -1038,6 +1059,7 @@ async def test_interval_reads_widened_window_fallback_also_fails(
     )
     coordinator = _make_coordinator(hass, api)
     coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
 
     old_ami_hour = datetime.now(tz=UTC) - timedelta(days=3)
     with (
@@ -1127,6 +1149,7 @@ async def test_seed_from_previous_preserves_reading_dates(
 
     api.get_linked_accounts = AsyncMock(side_effect=CannotConnectError("timeout"))
     coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
     data2 = await coordinator._async_update_data()
 
     assert MOCK_ACCOUNT_ID in data2.reading_dates
@@ -1194,6 +1217,7 @@ async def test_seed_from_previous_preserves_bills(hass: HomeAssistant) -> None:
 
     api.get_bills = AsyncMock(side_effect=CannotConnectError("timeout"))
     coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
     data2 = await coordinator._async_update_data()
 
     assert MOCK_ACCOUNT_ID in data2.bills
@@ -1356,6 +1380,7 @@ async def test_fetch_bill_history_skipped_in_interval_only_mode(
     api = _make_api()
     coordinator = _make_coordinator(hass, api)
     coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
     await coordinator.async_refresh_interval_only()
 
     api.get_electric_bill_history.assert_not_called()
@@ -1385,6 +1410,7 @@ async def test_seed_from_previous_preserves_bill_history(hass: HomeAssistant) ->
 
     api.get_electric_bill_history = AsyncMock(side_effect=Exception("portal down"))
     coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
     data2 = await coordinator._async_update_data()
 
     assert MOCK_ACCOUNT_ID in data2.electric_bill_history
@@ -1432,3 +1458,399 @@ async def test_meters_with_same_service_point_on_different_accounts(
         assert meter_data.service_point == "200"
         assert meter_data.key == f"{acct}_200"
         assert coordinator.get_latest_ami_usage(f"{acct}_200") is not None
+
+
+async def test_refresh_requests_overlap_within_the_limit(
+    hass: HomeAssistant,
+) -> None:
+    """Test independent calls run together, never above the concurrency limit."""
+    api = _make_api()
+    in_flight = 0
+    peak = 0
+
+    def _tracked(mock: AsyncMock) -> AsyncMock:
+        result = mock.return_value
+
+        async def _call(*_args: object, **_kwargs: object) -> object:
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(0.01)
+            in_flight -= 1
+            return result
+
+        return AsyncMock(side_effect=_call)
+
+    for name in (
+        "get_billing_account",
+        "get_energy_usages",
+        "get_energy_usage_costs",
+        "get_bills",
+        "get_electric_bill_history",
+        "get_gas_bill_history",
+        "get_ami_energy_usages",
+        "get_ami_energy_usages_15min",
+        "get_interval_reads",
+        "get_linked_accounts",
+    ):
+        setattr(api, name, _tracked(getattr(api, name)))
+    coordinator = _make_coordinator(hass, api)
+
+    await coordinator._async_update_data()
+
+    assert 1 < peak <= _MAX_CONCURRENT_REQUESTS
+
+
+async def test_refresh_finishes_other_fetches_before_raising(
+    hass: HomeAssistant,
+) -> None:
+    """Test an unexpected error surfaces only after the other fetches finish."""
+    api = _make_api()
+    bills_done = False
+
+    async def _slow_bills(*_args: object, **_kwargs: object) -> object:
+        nonlocal bills_done
+        await asyncio.sleep(0.01)
+        bills_done = True
+        return _mock_bills()
+
+    api.get_energy_usages = AsyncMock(side_effect=RuntimeError("boom"))
+    api.get_bills = AsyncMock(side_effect=_slow_bills)
+    coordinator = _make_coordinator(hass, api)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await coordinator._async_update_data()
+
+    assert bills_done
+
+
+# ---------------------------------------------------------------------------
+# Startup refresh and billing cache tests
+# ---------------------------------------------------------------------------
+
+
+def _store_with(data: dict | None) -> MagicMock:
+    """Return a Store mock that loads the given data."""
+    store = MagicMock()
+    store.async_load = AsyncMock(return_value=data)
+    store.async_save = AsyncMock()
+    return store
+
+
+def _billing_cache(fetched_at: datetime) -> dict:
+    """Return a billing cache as a full refresh saves it."""
+    return {
+        "fetched_at": fetched_at.isoformat(),
+        "bills": {MOCK_ACCOUNT_ID: _mock_bills()},
+        "costs": {MOCK_ACCOUNT_ID: _mock_costs()},
+        "electric_bill_history": {MOCK_ACCOUNT_ID: _mock_electric_bill_history()},
+        "gas_bill_history": {MOCK_ACCOUNT_ID: _mock_gas_bill_history()},
+        "reading_dates": {MOCK_ACCOUNT_ID: "2026-12-20"},
+        "usages": {MOCK_ACCOUNT_ID: _mock_usages()},
+    }
+
+
+@patch("custom_components.national_grid_us.coordinator.Store")
+async def test_startup_refresh_reuses_current_cache(
+    mock_store_cls, hass: HomeAssistant
+) -> None:
+    """Test the first refresh after a restart skips billing and AMI calls."""
+    mock_store_cls.return_value = _store_with(
+        {
+            "initial_import_done": True,
+            "billing_cache": _billing_cache(dt_util.utcnow()),
+        }
+    )
+    api = _make_api()
+    coordinator = _make_coordinator(hass, api)
+    await coordinator._async_setup()
+
+    data = await coordinator._async_update_data()
+
+    api.get_billing_account.assert_called_once()
+    api.get_energy_usages.assert_not_called()
+    api.get_bills.assert_not_called()
+    api.get_electric_bill_history.assert_not_called()
+    api.get_ami_energy_usages.assert_not_called()
+    api.get_linked_accounts.assert_not_called()
+    assert data.usages == {MOCK_ACCOUNT_ID: _mock_usages()}
+    assert data.reading_dates == {MOCK_ACCOUNT_ID: "2026-12-20"}
+    assert coordinator.needs_full_refresh is False
+    assert coordinator._interval_only_mode is False
+
+
+@patch("custom_components.national_grid_us.coordinator.Store")
+async def test_startup_refresh_flags_stale_cache(
+    mock_store_cls, hass: HomeAssistant
+) -> None:
+    """Test a cache from before the last daily refresh asks for a catch-up."""
+    mock_store_cls.return_value = _store_with(
+        {
+            "initial_import_done": True,
+            "billing_cache": _billing_cache(dt_util.utcnow() - timedelta(days=2)),
+        }
+    )
+    api = _make_api()
+    coordinator = _make_coordinator(hass, api)
+    await coordinator._async_setup()
+
+    data = await coordinator._async_update_data()
+
+    api.get_energy_usages.assert_not_called()
+    assert data.usages == {MOCK_ACCOUNT_ID: _mock_usages()}
+    assert coordinator.needs_full_refresh is True
+
+
+@patch("custom_components.national_grid_us.coordinator.Store")
+async def test_startup_refresh_without_cache(
+    mock_store_cls, hass: HomeAssistant
+) -> None:
+    """Test a restart with no cache still starts fast and asks for a catch-up."""
+    mock_store_cls.return_value = _store_with({"initial_import_done": True})
+    api = _make_api()
+    coordinator = _make_coordinator(hass, api)
+    await coordinator._async_setup()
+
+    data = await coordinator._async_update_data()
+
+    api.get_energy_usages.assert_not_called()
+    assert data.usages == {}
+    assert MOCK_ACCOUNT_ID in data.accounts
+    assert coordinator.needs_full_refresh is True
+
+
+@patch("custom_components.national_grid_us.coordinator.Store")
+async def test_only_the_first_refresh_is_a_startup_refresh(
+    mock_store_cls, hass: HomeAssistant
+) -> None:
+    """Test the refresh after the startup one fetches everything again."""
+    mock_store_cls.return_value = _store_with(
+        {
+            "initial_import_done": True,
+            "billing_cache": _billing_cache(dt_util.utcnow()),
+        }
+    )
+    api = _make_api()
+    coordinator = _make_coordinator(hass, api)
+    await coordinator._async_setup()
+
+    coordinator.data = await coordinator._async_update_data()
+    await coordinator._async_update_data()
+
+    api.get_energy_usages.assert_called_once()
+    api.get_ami_energy_usages.assert_called()
+
+
+@patch("custom_components.national_grid_us.coordinator.Store")
+async def test_full_refresh_saves_billing_cache(
+    mock_store_cls, hass: HomeAssistant
+) -> None:
+    """Test a full refresh saves its billing data for the next startup."""
+    store = _store_with({"initial_import_done": True})
+    mock_store_cls.return_value = store
+    api = _make_api()
+    coordinator = _make_coordinator(hass, api)
+    await coordinator._async_setup()
+    coordinator._startup_refresh = False
+
+    await coordinator._async_update_data()
+
+    store.async_delay_save.assert_called_once()
+    saved = store.async_delay_save.call_args.args[0]()
+    assert saved["initial_import_done"] is True
+    cache = saved["billing_cache"]
+    assert dt_util.parse_datetime(cache["fetched_at"]) is not None
+    assert cache["usages"] == {MOCK_ACCOUNT_ID: _mock_usages()}
+    assert cache["bills"] == {MOCK_ACCOUNT_ID: _mock_bills()}
+
+
+@patch("custom_components.national_grid_us.coordinator.Store")
+async def test_interval_only_refresh_does_not_save_cache(
+    mock_store_cls, hass: HomeAssistant
+) -> None:
+    """Test an interval-only refresh leaves the billing cache alone."""
+    store = _store_with({"initial_import_done": True})
+    mock_store_cls.return_value = store
+    api = _make_api()
+    coordinator = _make_coordinator(hass, api)
+    await coordinator._async_setup()
+    coordinator._startup_refresh = False
+
+    await coordinator.async_refresh_interval_only()
+
+    store.async_delay_save.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("local_now", "local_fetched", "current"),
+    [
+        # After 00:18 the cache must be from today's daily refresh or later.
+        ("2026-12-07 09:00", "2026-12-07 00:20", True),
+        ("2026-12-07 09:00", "2026-12-07 00:10", False),
+        # Before 00:18 yesterday's daily refresh still counts.
+        ("2026-12-07 00:10", "2026-12-06 00:30", True),
+        ("2026-12-07 00:10", "2026-12-06 00:10", False),
+    ],
+)
+async def test_billing_cache_current_follows_daily_refresh(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    local_now: str,
+    local_fetched: str,
+    current: bool,
+) -> None:
+    """Test the cache counts as current only after the latest 00:18 refresh."""
+    tz = dt_util.get_default_time_zone()
+    now = datetime.strptime(local_now, "%Y-%m-%d %H:%M").replace(tzinfo=tz)
+    fetched = datetime.strptime(local_fetched, "%Y-%m-%d %H:%M").replace(tzinfo=tz)
+    freezer.move_to(now)
+    coordinator = _make_coordinator(hass, _make_api())
+    coordinator._stored = {"billing_cache": {"fetched_at": fetched.isoformat()}}
+
+    assert coordinator._billing_cache_current() is current
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [{}, {"billing_cache": "nope"}, {"billing_cache": {"fetched_at": "garbage"}}],
+)
+async def test_billing_cache_current_rejects_bad_cache(
+    hass: HomeAssistant, stored: dict
+) -> None:
+    """Test a missing or malformed cache is never current."""
+    coordinator = _make_coordinator(hass, _make_api())
+    coordinator._stored = stored
+
+    assert coordinator._billing_cache_current() is False
+
+
+# ---------------------------------------------------------------------------
+# Saved sign-in tests
+# ---------------------------------------------------------------------------
+
+_SIGN_IN = {"version": 1, "access_token": "token", "expires_at": 1.0}
+
+
+def _auth_store_with(data: dict | None) -> MagicMock:
+    """Return a sign-in store mock that loads the given data."""
+    store = MagicMock()
+    store.async_load = AsyncMock(return_value=data)
+    store.async_remove = AsyncMock()
+    return store
+
+
+async def _setup_with_sign_in(
+    hass: HomeAssistant, api: AsyncMock, saved: dict | None
+) -> tuple[NationalGridDataUpdateCoordinator, MagicMock]:
+    """Run _async_setup with the given saved sign-in."""
+    coordinator = _make_coordinator(hass, api)
+    coordinator.config_entry.data = {
+        CONF_SELECTED_ACCOUNTS: [MOCK_ACCOUNT_ID],
+        "username": "test@example.com",
+    }
+    auth = _auth_store_with(saved)
+    with (
+        patch(
+            "custom_components.national_grid_us.coordinator.Store",
+            return_value=_store_with({}),
+        ),
+        patch(
+            "custom_components.national_grid_us.coordinator.auth_store",
+            return_value=auth,
+        ),
+    ):
+        await coordinator._async_setup()
+    return coordinator, auth
+
+
+async def test_saved_sign_in_is_restored_for_same_username(
+    hass: HomeAssistant,
+) -> None:
+    """Test the saved sign-in is handed to the client before the first refresh."""
+    api = _make_api()
+    api.restore_auth_state = AsyncMock(return_value=True)
+
+    coordinator, _ = await _setup_with_sign_in(
+        hass, api, {"username": "test@example.com", "state": _SIGN_IN}
+    )
+
+    api.restore_auth_state.assert_awaited_once_with(_SIGN_IN)
+    assert coordinator._saved_auth_state == _SIGN_IN
+
+
+@pytest.mark.parametrize(
+    "saved",
+    [
+        None,
+        {"username": "someone@else.com", "state": _SIGN_IN},
+        {"username": "test@example.com", "state": "nope"},
+    ],
+)
+async def test_saved_sign_in_is_ignored_when_not_usable(
+    hass: HomeAssistant, saved: dict | None
+) -> None:
+    """Test a missing, foreign or malformed sign-in is never restored."""
+    api = _make_api()
+
+    await _setup_with_sign_in(hass, api, saved)
+
+    api.restore_auth_state.assert_not_awaited()
+
+
+async def test_refresh_saves_a_changed_sign_in(hass: HomeAssistant) -> None:
+    """Test a refresh saves the sign-in once, and again only when it changes."""
+    api = _make_api()
+    api.export_auth_state = MagicMock(return_value=_SIGN_IN)
+    coordinator, auth = await _setup_with_sign_in(hass, api, None)
+    coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
+
+    await coordinator._async_update_data()
+    await coordinator._async_update_data()
+
+    auth.async_delay_save.assert_called_once()
+    assert auth.async_delay_save.call_args.args[0]() == {
+        "username": "test@example.com",
+        "state": _SIGN_IN,
+    }
+
+    api.export_auth_state.return_value = {**_SIGN_IN, "access_token": "new"}
+    await coordinator._async_update_data()
+    assert auth.async_delay_save.call_count == 2
+
+
+async def test_refresh_does_not_save_without_a_token(hass: HomeAssistant) -> None:
+    """Test nothing is saved while the client holds no token."""
+    api = _make_api()
+    coordinator, auth = await _setup_with_sign_in(hass, api, None)
+    coordinator._startup_refresh = False
+
+    await coordinator._async_update_data()
+
+    auth.async_delay_save.assert_not_called()
+
+
+async def test_rejected_credentials_forget_the_sign_in(hass: HomeAssistant) -> None:
+    """Test an auth failure deletes the saved sign-in."""
+    api = _make_api()
+    api.get_billing_account = AsyncMock(side_effect=InvalidAuthError("Bad creds"))
+    coordinator, auth = await _setup_with_sign_in(hass, api, None)
+    coordinator._startup_refresh = False
+
+    with pytest.raises(ConfigEntryAuthFailed):
+        await coordinator._async_update_data()
+    await hass.async_block_till_done()
+
+    auth.async_remove.assert_awaited_once()
+    assert coordinator._saved_auth_state is None
+
+
+async def test_sign_in_helpers_without_setup(hass: HomeAssistant) -> None:
+    """Test saving and forgetting do nothing before the store exists."""
+    api = _make_api()
+    coordinator = _make_coordinator(hass, api)
+
+    coordinator._save_sign_in()
+    coordinator._forget_sign_in()
+
+    api.export_auth_state.assert_not_called()

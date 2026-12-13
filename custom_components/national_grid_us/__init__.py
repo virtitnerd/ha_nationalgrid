@@ -26,11 +26,16 @@ from homeassistant.const import (
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_track_time_change
+from homeassistant.helpers.storage import Store
 from homeassistant.util.unit_conversion import EnergyConverter
 from sqlalchemy import text as sa_text
 
 from .const import _LOGGER, DOMAIN
-from .coordinator import DAILY_REFRESH_MINUTE, NationalGridDataUpdateCoordinator
+from .coordinator import (
+    DAILY_REFRESH_MINUTE,
+    NationalGridDataUpdateCoordinator,
+    auth_store,
+)
 from .statistics import async_import_all_statistics
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -381,3 +386,12 @@ async def async_unload_entry(
     ):
         hass.services.async_remove(DOMAIN, SERVICE_FORCE_REFRESH)
     return unload_ok
+
+
+async def async_remove_entry(
+    hass: HomeAssistant,
+    entry: NationalGridConfigEntry,
+) -> None:
+    """Delete the entry's saved sign-in and cached data when it is removed."""
+    await auth_store(hass, entry.entry_id).async_remove()
+    await Store(hass, 1, f"{DOMAIN}.{entry.entry_id}").async_remove()

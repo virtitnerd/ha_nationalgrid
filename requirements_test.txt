@@ -3,4 +3,4 @@
 # plugin's Home Assistant. Pinning both in one resolve fails.
 pytest-homeassistant==2026.12.1
 pytest-cov
-py-nationalgrid==0.6.8
+py-nationalgrid==0.7.0

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.const import CONF_USERNAME
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.storage import Store
@@ -57,6 +58,16 @@ DAILY_REFRESH_MINUTE = 18
 # to wait before writing it, so several changes collapse into one write.
 _BILLING_CACHE_KEY = "billing_cache"
 _STORE_SAVE_DELAY = 10
+
+
+def auth_store(hass: HomeAssistant, entry_id: str) -> Store:
+    """Return the private store holding an entry's saved sign-in.
+
+    It holds bearer tokens and SSO cookies (never the password), so it is
+    written with owner-only file permissions, like the config entries file.
+    """
+    return Store(hass, 1, f"{DOMAIN}.{entry_id}.auth", private=True)
+
 
 # Requests in flight at once during a refresh. The independent calls of a
 # refresh run concurrently to keep startup short; this keeps the burst polite.
@@ -160,6 +171,8 @@ class NationalGridDataUpdateCoordinator(
         self._pending_full_refresh = False  # Retry flag for failed full refreshes
         self._store: Store | None = None  # Initialised in _async_setup()
         self._stored: dict[str, Any] = {}  # Mirror of what the store holds
+        self._auth_store: Store | None = None  # Initialised in _async_setup()
+        self._saved_auth_state: dict[str, Any] | None = None
         self._request_slots = asyncio.Semaphore(_MAX_CONCURRENT_REQUESTS)
         self.import_lock = asyncio.Lock()  # One statistics import at a time
         # The first refresh after setup reuses cached billing data (see _async_setup)
@@ -181,6 +194,38 @@ class NationalGridDataUpdateCoordinator(
         if self._stored.get("initial_import_done", False):
             self._is_first_refresh = False
             _LOGGER.debug("Skipping full first-refresh — initial import already done")
+        await self._async_restore_sign_in()
+
+    async def _async_restore_sign_in(self) -> None:
+        """Reuse the sign-in saved by the last run, if it is for this username."""
+        self._auth_store = auth_store(self.hass, self.config_entry.entry_id)
+        saved = await self._auth_store.async_load()
+        if not isinstance(saved, dict) or saved.get(
+            "username"
+        ) != self.config_entry.data.get(CONF_USERNAME):
+            return
+        state = saved.get("state")
+        if isinstance(state, dict) and await self.api.restore_auth_state(state):
+            self._saved_auth_state = state
+            _LOGGER.debug("Reusing the saved National Grid sign-in")
+
+    def _save_sign_in(self) -> None:
+        """Save the current sign-in when it changed, so a restart can reuse it."""
+        if self._auth_store is None:
+            return
+        state = self.api.export_auth_state()
+        if not state.get("access_token") or state == self._saved_auth_state:
+            return
+        self._saved_auth_state = state
+        saved = {"username": self.config_entry.data.get(CONF_USERNAME), "state": state}
+        self._auth_store.async_delay_save(lambda: saved, _STORE_SAVE_DELAY)
+
+    def _forget_sign_in(self) -> None:
+        """Drop the saved sign-in after National Grid rejected the credentials."""
+        if self._auth_store is None:
+            return
+        self._saved_auth_state = None
+        self.hass.async_create_task(self._auth_store.async_remove())
 
     def _billing_cache_current(self) -> bool:
         """Return whether the cached billing data is from the latest daily refresh."""
@@ -262,6 +307,7 @@ class NationalGridDataUpdateCoordinator(
             _LOGGER.error(
                 "Authentication failed during %s refresh: %s", mode, exception
             )
+            self._forget_sign_in()
             raise ConfigEntryAuthFailed(exception) from exception
         except (
             CannotConnectError,
@@ -280,6 +326,7 @@ class NationalGridDataUpdateCoordinator(
         if not self._previous_update_success:
             _LOGGER.info("National Grid service recovered")
         self._previous_update_success = True
+        self._save_sign_in()
         return data
 
     async def _fetch_all_data(  # noqa: PLR0912, PLR0915

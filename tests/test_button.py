@@ -125,6 +125,8 @@ def config_entry(hass: HomeAssistant):
 
 def _make_api_mock() -> AsyncMock:
     api = AsyncMock()
+    api.export_auth_state = MagicMock(return_value={"version": 1})
+    api.restore_auth_state = AsyncMock(return_value=False)
     api.get_billing_account = AsyncMock(return_value=_mock_billing_account())
     api.get_energy_usages = AsyncMock(return_value=_mock_usages())
     api.get_energy_usage_costs = AsyncMock(return_value=_mock_costs())

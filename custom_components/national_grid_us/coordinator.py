@@ -51,6 +51,18 @@ _DATETIME_LOG_LEN = 16
 # size / request duration).
 _MAX_INTERVAL_LOOKBACK_DAYS = 7
 
+# Default and maximum lookback for incremental AMI refreshes. Incremental
+# refreshes always reach back at least 7 days, or further to the last hour
+# already recorded in statistics if AMI fell behind, capped at National
+# Grid's ~45-day hot-storage window.
+_DEFAULT_AMI_LOOKBACK_DAYS = 7
+_MAX_AMI_LOOKBACK_DAYS = 45
+
+# Maximum hourly retries after a failed or incomplete midnight full refresh
+# before waiting for the next midnight cycle (avoids retrying every hour all
+# day for a newly installed meter that genuinely has no AMI data yet).
+_MAX_FULL_REFRESH_RETRIES = 6
+
 # Minute of each hour the scheduled refresh runs; 00:18 is the daily full one.
 DAILY_REFRESH_MINUTE = 18
 
@@ -169,6 +181,8 @@ class NationalGridDataUpdateCoordinator(
         self._interval_only_mode = False  # When True, only fetch interval reads
         self._is_midnight_refresh = False  # When True, force full hourly import
         self._pending_full_refresh = False  # Retry flag for failed full refreshes
+        self._full_refresh_incomplete = False  # Set when a full refresh misses data
+        self._full_refresh_retries = 0  # Consecutive hourly retries since midnight
         self._store: Store | None = None  # Initialised in _async_setup()
         self._stored: dict[str, Any] = {}  # Mirror of what the store holds
         self._auth_store: Store | None = None  # Initialised in _async_setup()
@@ -272,19 +286,38 @@ class NationalGridDataUpdateCoordinator(
         If the refresh fails, sets a pending flag so the next scheduled
         interval retries a full refresh instead of interval-only.
         """
+        was_retry = self._pending_full_refresh
         self._is_midnight_refresh = True
         try:
             await self.async_refresh()
         finally:
             self._is_midnight_refresh = False
 
-        if self.last_update_success:
+        if self.last_update_success and not self._full_refresh_incomplete:
             self._pending_full_refresh = False
+            self._full_refresh_retries = 0
         else:
-            self._pending_full_refresh = True
-            _LOGGER.warning(
-                "Full refresh failed — will retry at next scheduled interval"
+            self._full_refresh_retries = (
+                self._full_refresh_retries + 1 if was_retry else 1
             )
+            reason = (
+                "failed" if not self.last_update_success else "returned incomplete data"
+            )
+            if self._full_refresh_retries <= _MAX_FULL_REFRESH_RETRIES:
+                self._pending_full_refresh = True
+                _LOGGER.warning(
+                    "Full refresh %s — will retry at next scheduled interval (%s/%s)",
+                    reason,
+                    self._full_refresh_retries,
+                    _MAX_FULL_REFRESH_RETRIES,
+                )
+            else:
+                self._pending_full_refresh = False
+                _LOGGER.warning(
+                    "Full refresh %s after %s retries — waiting for next daily refresh",
+                    reason,
+                    _MAX_FULL_REFRESH_RETRIES,
+                )
 
     async def _async_update_data(self) -> NationalGridCoordinatorData:
         """Update data via library."""
@@ -341,6 +374,7 @@ class NationalGridDataUpdateCoordinator(
         if self._interval_only_mode:
             _LOGGER.info("Interval-only refresh started")
         else:
+            self._full_refresh_incomplete = False
             _LOGGER.info(
                 "Full refresh started for %s account(s)", len(selected_accounts)
             )
@@ -429,6 +463,8 @@ class NationalGridDataUpdateCoordinator(
             if isinstance(
                 result, (CannotConnectError, RetryExhaustedError, NationalGridError)
             ):
+                if not self._interval_only_mode:
+                    self._full_refresh_incomplete = True
                 _LOGGER.warning(
                     "Error fetching data for account %s: %s", account_id, result
                 )
@@ -453,16 +489,17 @@ class NationalGridDataUpdateCoordinator(
                 ami_count,
                 interval_count,
             )
-            self._save_billing_cache(
-                {
-                    "bills": bills,
-                    "costs": costs,
-                    "electric_bill_history": electric_bill_history,
-                    "gas_bill_history": gas_bill_history,
-                    "reading_dates": reading_dates,
-                    "usages": usages,
-                }
-            )
+            if not self._full_refresh_incomplete:
+                self._save_billing_cache(
+                    {
+                        "bills": bills,
+                        "costs": costs,
+                        "electric_bill_history": electric_bill_history,
+                        "gas_bill_history": gas_bill_history,
+                        "reading_dates": reading_dates,
+                        "usages": usages,
+                    }
+                )
 
         # After first successful refresh, mark as complete and persist so
         # subsequent HA restarts skip the slow epoch→today AMI fetch.
@@ -792,6 +829,7 @@ class NationalGridDataUpdateCoordinator(
                         sp,
                         today,
                         ami_usages,
+                        account_id=account_id,
                         key=meter_key(account_id, sp),
                         is_first_refresh=is_first_refresh,
                     )
@@ -913,6 +951,35 @@ class NationalGridDataUpdateCoordinator(
         else:
             _LOGGER.debug("No interval reads returned for meter %s", sp)
 
+    async def _resolve_incremental_ami_start(
+        self, sp: str, account_id: str, fuel_type: str, today: date
+    ) -> date:
+        """Compute the start date for an incremental AMI fetch.
+
+        Always reaches back at least _DEFAULT_AMI_LOOKBACK_DAYS, and extends
+        further back to the last hour covered by recorded AMI statistics when
+        publishing or previous refreshes fell behind (capped at
+        _MAX_AMI_LOOKBACK_DAYS).
+        """
+        default_from = today - timedelta(days=_DEFAULT_AMI_LOOKBACK_DAYS)
+        if not account_id:
+            return default_from
+
+        from .statistics import get_ami_last_covered_hour  # noqa: PLC0415
+
+        ami_last_hour = await get_ami_last_covered_hour(
+            self.hass,
+            sp,
+            account_id,
+            is_gas=fuel_type == "Gas",
+        )
+        if ami_last_hour is None:
+            return default_from
+
+        ami_last_date = ami_last_hour.astimezone().date()
+        max_lookback = today - timedelta(days=_MAX_AMI_LOOKBACK_DAYS)
+        return min(default_from, max(ami_last_date, max_lookback))
+
     async def _fetch_ami_graphql_data(  # noqa: PLR0913
         self,
         meter: Meter,
@@ -921,6 +988,7 @@ class NationalGridDataUpdateCoordinator(
         today: date,
         ami_usages: dict[str, list[AmiEnergyUsage]],
         *,
+        account_id: str = "",
         key: str,
         is_first_refresh: bool = False,
     ) -> None:
@@ -931,7 +999,8 @@ class NationalGridDataUpdateCoordinator(
 
         Pass 1 — bulk history via get_ami_energy_usages() (daily/hourly endpoint):
           First refresh: epoch → today-4d (inclusive)
-          Incremental:   today-7d → today-4d (inclusive)
+          Incremental:   min(today-7d, last covered AMI date, clamped to 45d)
+                         → today-4d (inclusive)
           Falls back to get_ami_energy_usages_15min() over the same range if
           the primary fails entirely on first refresh.
 
@@ -965,7 +1034,9 @@ class NationalGridDataUpdateCoordinator(
                 sp,
             )
         else:
-            date_from = today - timedelta(days=7)
+            date_from = await self._resolve_incremental_ami_start(
+                sp, account_id, meter_kwargs["fuel_type"], today
+            )
             _LOGGER.debug(
                 "Incremental: fetching AMI %s→%s (hourly) + %s→%s (15-min)"
                 " for meter %s",
@@ -977,6 +1048,7 @@ class NationalGridDataUpdateCoordinator(
             )
 
         # Pass 1: bulk history (hourly records)
+        ami_failed = False
         bulk_data: list[AmiEnergyUsage] = []
         try:
             async with self._request_slots:
@@ -1010,6 +1082,7 @@ class NationalGridDataUpdateCoordinator(
                     RetryExhaustedError,
                     NationalGridError,
                 ) as err2:
+                    ami_failed = True
                     _LOGGER.debug(
                         "Could not fetch bulk AMI for meter %s"
                         " (both methods failed): %s",
@@ -1017,6 +1090,7 @@ class NationalGridDataUpdateCoordinator(
                         err2,
                     )
             else:
+                ami_failed = True
                 _LOGGER.debug("Could not fetch bulk AMI for meter %s: %s", sp, err)
 
         # Pass 2: recent 72 h at 15-min resolution
@@ -1033,12 +1107,18 @@ class NationalGridDataUpdateCoordinator(
             RetryExhaustedError,
             NationalGridError,
         ) as err:
+            ami_failed = True
             _LOGGER.debug("Could not fetch recent 15-min AMI for meter %s: %s", sp, err)
 
         combined = bulk_data + recent_data
         if combined:
             ami_usages[key] = combined
             self._log_ami_results(combined, sp)
+        else:
+            ami_failed = True
+
+        if ami_failed:
+            self._full_refresh_incomplete = True
 
     @staticmethod
     def _log_ami_results(ami_data: list[AmiEnergyUsage], sp: str) -> None:
@@ -1273,6 +1353,7 @@ class NationalGridDataUpdateCoordinator(
             sp=service_point,
             today=today,
             ami_usages=self.data.ami_usages,
+            account_id=meter_data.account_id,
             key=key,
             is_first_refresh=True,
         )

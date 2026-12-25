@@ -733,6 +733,112 @@ async def test_async_refresh_full_with_clear_sets_pending_on_failure(
     assert coordinator._pending_full_refresh is True
 
 
+@patch("custom_components.national_grid_us.coordinator.Store")
+async def test_async_refresh_full_with_clear_sets_pending_on_ami_error(
+    mock_store_cls: MagicMock, hass: HomeAssistant
+) -> None:
+    """Test AMI errors during midnight refresh set pending retry and skip cache save."""
+    mock_store = _store_with({"initial_import_done": True})
+    mock_store_cls.return_value = mock_store
+
+    api = _make_api()
+    api.get_ami_energy_usages = AsyncMock(side_effect=NationalGridError("504 timeout"))
+    api.get_ami_energy_usages_15min = AsyncMock(
+        side_effect=NationalGridError("504 timeout")
+    )
+    coordinator = _make_coordinator(hass, api)
+    await coordinator._async_setup()
+
+    await coordinator.async_refresh_full_with_clear()
+
+    assert coordinator.last_update_success is True
+    assert coordinator.pending_full_refresh is True
+    assert "billing_cache" not in coordinator._stored
+
+
+@patch("custom_components.national_grid_us.coordinator.Store")
+async def test_async_refresh_full_with_clear_sets_pending_on_empty_ami(
+    mock_store_cls: MagicMock, hass: HomeAssistant
+) -> None:
+    """Test empty AMI responses (e.g. swallowed 504s) set retry and skip cache."""
+    mock_store = _store_with({"initial_import_done": True})
+    mock_store_cls.return_value = mock_store
+
+    api = _make_api()
+    api.get_ami_energy_usages = AsyncMock(return_value=[])
+    api.get_ami_energy_usages_15min = AsyncMock(return_value=[])
+    coordinator = _make_coordinator(hass, api)
+    await coordinator._async_setup()
+
+    await coordinator.async_refresh_full_with_clear()
+
+    assert coordinator.pending_full_refresh is True
+    assert "billing_cache" not in coordinator._stored
+
+
+async def test_async_refresh_full_with_clear_sets_pending_on_account_error(
+    hass: HomeAssistant,
+) -> None:
+    """Test per-account errors during midnight refresh set pending_full_refresh."""
+    api = _make_api()
+    api.get_billing_account = AsyncMock(side_effect=NationalGridError("504 timeout"))
+    coordinator = _make_coordinator(hass, api)
+    coordinator._is_first_refresh = False
+
+    await coordinator.async_refresh_full_with_clear()
+
+    assert coordinator.pending_full_refresh is True
+
+
+@patch("custom_components.national_grid_us.coordinator.Store")
+async def test_async_refresh_full_with_clear_recovers_after_ami_failure(
+    mock_store_cls: MagicMock, hass: HomeAssistant
+) -> None:
+    """Test a subsequent healthy full refresh clears pending_full_refresh and caches."""
+    mock_store = _store_with({"initial_import_done": True})
+    mock_store_cls.return_value = mock_store
+
+    api = _make_api()
+    api.get_ami_energy_usages = AsyncMock(return_value=[])
+    api.get_ami_energy_usages_15min = AsyncMock(return_value=[])
+    coordinator = _make_coordinator(hass, api)
+    await coordinator._async_setup()
+
+    await coordinator.async_refresh_full_with_clear()
+    assert coordinator.pending_full_refresh is True
+    assert "billing_cache" not in coordinator._stored
+
+    api.get_ami_energy_usages = AsyncMock(return_value=_mock_ami_usages())
+    api.get_ami_energy_usages_15min = AsyncMock(return_value=_mock_ami_usages())
+
+    await coordinator.async_refresh_full_with_clear()
+    assert coordinator.pending_full_refresh is False
+    assert "billing_cache" in coordinator._stored
+
+
+async def test_async_refresh_full_with_clear_stops_retrying_after_cap(
+    hass: HomeAssistant,
+) -> None:
+    """Test hourly retries stop after _MAX_FULL_REFRESH_RETRIES until next midnight."""
+    from custom_components.national_grid_us.coordinator import (
+        _MAX_FULL_REFRESH_RETRIES,
+    )
+
+    api = _make_api()
+    api.get_ami_energy_usages = AsyncMock(return_value=[])
+    api.get_ami_energy_usages_15min = AsyncMock(return_value=[])
+    coordinator = _make_coordinator(hass, api)
+    coordinator._is_first_refresh = False
+
+    for _ in range(_MAX_FULL_REFRESH_RETRIES):
+        await coordinator.async_refresh_full_with_clear()
+        assert coordinator.pending_full_refresh is True
+
+    # Next failure exceeds the cap and stops retrying until the next midnight cycle
+    await coordinator.async_refresh_full_with_clear()
+    assert coordinator.pending_full_refresh is False
+
+
 # ---------------------------------------------------------------------------
 # reset_to_first_refresh tests
 # ---------------------------------------------------------------------------
@@ -804,6 +910,48 @@ async def test_incremental_full_refresh_uses_7_day_window(
     date_from = call_kwargs.kwargs["date_from"]
     days_back = (datetime.now(UTC).date() - date_from).days
     assert 6 <= days_back <= 8, f"Expected 7-day incremental window, got {days_back}"
+
+
+async def test_incremental_full_refresh_anchors_to_stale_ami_last_hour(
+    hass: HomeAssistant,
+) -> None:
+    """Test incremental AMI fetch reaches back to last covered hour when >7d behind."""
+    api = _make_api()
+    coordinator = _make_coordinator(hass, api)
+    coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
+
+    stale_ami_hour = datetime.now(tz=UTC) - timedelta(days=14)
+    with patch(
+        "custom_components.national_grid_us.statistics.get_ami_last_covered_hour",
+        AsyncMock(return_value=stale_ami_hour),
+    ):
+        await coordinator._async_update_data()
+
+    date_from = api.get_ami_energy_usages.call_args.kwargs["date_from"]
+    days_back = (datetime.now(UTC).date() - date_from).days
+    assert 13 <= days_back <= 15, f"Expected ~14-day anchored window, got {days_back}"
+
+
+async def test_incremental_full_refresh_caps_ami_lookback_at_45_days(
+    hass: HomeAssistant,
+) -> None:
+    """Test incremental AMI lookback is capped at 45 days for very stale stats."""
+    api = _make_api()
+    coordinator = _make_coordinator(hass, api)
+    coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
+
+    very_stale_ami_hour = datetime.now(tz=UTC) - timedelta(days=90)
+    with patch(
+        "custom_components.national_grid_us.statistics.get_ami_last_covered_hour",
+        AsyncMock(return_value=very_stale_ami_hour),
+    ):
+        await coordinator._async_update_data()
+
+    date_from = api.get_ami_energy_usages.call_args.kwargs["date_from"]
+    days_back = (datetime.now(UTC).date() - date_from).days
+    assert days_back == 45
 
 
 def test_log_ami_results_no_dates(caplog: pytest.LogCaptureFixture) -> None:

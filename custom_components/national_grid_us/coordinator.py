@@ -555,17 +555,22 @@ class NationalGridDataUpdateCoordinator(
         async def _fetch_billing_data() -> None:
             """Fetch usage, cost and bill data, which do not depend on each other."""
 
+            # A failed fetch returns None and keeps the previous refresh's data.
             async def _usages() -> None:
-                usages[account_id] = await self._fetch_usages(account_id, from_month)
+                result = await self._fetch_usages(account_id, from_month)
+                if result is not None:
+                    usages[account_id] = result
 
             async def _costs() -> None:
                 # company_code is the region from the billing account.
-                costs[account_id] = await self._fetch_costs(
-                    account_id, today, billing_account
-                )
+                result = await self._fetch_costs(account_id, today, billing_account)
+                if result is not None:
+                    costs[account_id] = result
 
             async def _bills() -> None:
-                bills[account_id] = await self._fetch_bills(account_id)
+                result = await self._fetch_bills(account_id)
+                if result is not None:
+                    bills[account_id] = result
 
             await _gather(
                 _usages(),
@@ -596,7 +601,7 @@ class NationalGridDataUpdateCoordinator(
 
     async def _fetch_usages(
         self, account_id: str, from_month: int
-    ) -> list[EnergyUsage]:
+    ) -> list[EnergyUsage] | None:
         """Fetch energy usage records for an account.
 
         Args:
@@ -604,7 +609,7 @@ class NationalGridDataUpdateCoordinator(
             from_month: Start month in YYYYMM format.
 
         Returns:
-            List of energy usage records.
+            List of energy usage records, or None if the fetch failed.
 
         """
         try:
@@ -624,12 +629,13 @@ class NationalGridDataUpdateCoordinator(
             NationalGridError,
             ValueError,
         ) as err:
-            _LOGGER.debug(
-                "Could not fetch energy usages for account %s: %s",
+            _LOGGER.warning(
+                "Could not fetch energy usages for account %s, keeping previous"
+                " data: %s",
                 account_id,
                 err,
             )
-            return []
+            return None
         else:
             return account_usages
 
@@ -638,8 +644,8 @@ class NationalGridDataUpdateCoordinator(
         account_id: str,
         today: date,
         billing_account: BillingAccount,
-    ) -> list[EnergyUsageCost]:
-        """Fetch energy cost records for an account."""
+    ) -> list[EnergyUsageCost] | None:
+        """Fetch energy cost records for an account; None if the fetch failed."""
         try:
             region = billing_account.get("region", "")
             if not region:
@@ -662,17 +668,18 @@ class NationalGridDataUpdateCoordinator(
             NationalGridError,
             ValueError,
         ) as err:
-            _LOGGER.debug(
-                "Could not fetch energy costs for account %s: %s",
+            _LOGGER.warning(
+                "Could not fetch energy costs for account %s, keeping previous"
+                " data: %s",
                 account_id,
                 err,
             )
-            return []
+            return None
         else:
             return account_costs
 
-    async def _fetch_bills(self, account_id: str) -> list[Bill]:
-        """Fetch bill history for an account."""
+    async def _fetch_bills(self, account_id: str) -> list[Bill] | None:
+        """Fetch bill history for an account; None if the fetch failed."""
         try:
             async with self._request_slots:
                 bills = await self.api.get_bills(account_id)
@@ -683,8 +690,12 @@ class NationalGridDataUpdateCoordinator(
             NationalGridError,
             ValueError,
         ) as err:
-            _LOGGER.debug("Could not fetch bills for account %s: %s", account_id, err)
-            return []
+            _LOGGER.warning(
+                "Could not fetch bills for account %s, keeping previous data: %s",
+                account_id,
+                err,
+            )
+            return None
         else:
             return bills
 

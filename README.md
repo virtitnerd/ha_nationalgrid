@@ -81,12 +81,12 @@ There's no cost statistic for:
 
 ## Updates
 
-The integration refreshes at 18 minutes past each hour.
+The integration refreshes once an hour, at a fixed minute between :18 and :27 that is picked per install, so installs don't all call National Grid at the same moment.
 
-- **00:18:** everything: bills, usage, costs and the last few days of smart meter readings, so late or corrected readings are picked up.
+- **Once a day, between 02:18 and 04:27:** everything: bills, usage, costs and the last few days of smart meter readings, so late or corrected readings are picked up.
 - **Every other hour:** near-real-time electric readings only.
 
-Restarts reuse the data from the last midnight refresh and your saved sign-in, so they don't download everything again. The sign-in is kept in Home Assistant's private storage and removed with the integration.
+The debug log shows this install's times at startup. Restarts reuse the data from the last daily refresh and your saved sign-in, so they don't download everything again. The sign-in is kept in Home Assistant's private storage and removed with the integration.
 
 ## Force refresh
 

@@ -208,13 +208,15 @@ async def test_force_refresh_service_with_specific_entry_id(
     assert mock_stats.called
 
 
-async def test_scheduled_refresh_midnight(hass: HomeAssistant, config_entry) -> None:
-    """Test _scheduled_refresh triggers full refresh at hour=0 (midnight)."""
+async def test_scheduled_refresh_daily(hass: HomeAssistant, config_entry) -> None:
+    """Test _scheduled_refresh runs the full refresh at the entry's daily hour."""
     captured_cb = None
+    captured_kw: dict = {}
 
-    def _capture(_hass, callback, **_kw):
+    def _capture(_hass, callback, **kw):
         nonlocal captured_cb
         captured_cb = callback
+        captured_kw.update(kw)
         return lambda: None
 
     with (
@@ -231,9 +233,16 @@ async def test_scheduled_refresh_midnight(hass: HomeAssistant, config_entry) -> 
     coordinator.async_refresh_full_with_clear = AsyncMock()
     coordinator.async_refresh_interval_only = AsyncMock()
 
-    captured_cb(datetime(2026, 1, 1, 0, 18, 0, tzinfo=UTC))
-    await hass.async_block_till_done()
+    schedule = coordinator.refresh_schedule
+    assert captured_kw == {"minute": schedule.minute, "second": schedule.second}
 
+    captured_cb(datetime(2026, 1, 1, 0, schedule.minute, tzinfo=UTC))
+    await hass.async_block_till_done()
+    coordinator.async_refresh_full_with_clear.assert_not_called()
+    coordinator.async_refresh_interval_only.assert_called_once()
+
+    captured_cb(datetime(2026, 1, 1, schedule.hour, schedule.minute, tzinfo=UTC))
+    await hass.async_block_till_done()
     coordinator.async_refresh_full_with_clear.assert_called_once()
 
 
@@ -298,7 +307,8 @@ async def test_scheduled_refresh_interval_only(
 
     coordinator._pending_full_refresh = False
 
-    captured_cb(datetime(2026, 1, 1, 14, 18, 0, tzinfo=UTC))
+    minute = coordinator.refresh_schedule.minute
+    captured_cb(datetime(2026, 1, 1, 14, minute, tzinfo=UTC))
     await hass.async_block_till_done()
 
     coordinator.async_refresh_interval_only.assert_called_once()

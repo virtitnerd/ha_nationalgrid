@@ -27,6 +27,8 @@ from custom_components.national_grid_us.const import (
 from custom_components.national_grid_us.coordinator import (
     _MAX_CONCURRENT_REQUESTS,
     NationalGridDataUpdateCoordinator,
+    RefreshSchedule,
+    refresh_schedule,
 )
 
 from .conftest import (
@@ -49,6 +51,7 @@ def _make_coordinator(
 ) -> NationalGridDataUpdateCoordinator:
     """Create a coordinator with a mock API client and config entry."""
     mock_entry = MagicMock()
+    mock_entry.entry_id = "test_entry_id"
     mock_entry.data = {CONF_SELECTED_ACCOUNTS: [MOCK_ACCOUNT_ID]}
     with (
         patch(
@@ -1748,9 +1751,22 @@ async def test_billing_cache_current_follows_daily_refresh(
     fetched = datetime.strptime(local_fetched, "%Y-%m-%d %H:%M").replace(tzinfo=tz)
     freezer.move_to(now)
     coordinator = _make_coordinator(hass, _make_api())
+    coordinator.refresh_schedule = RefreshSchedule(0, 18, 0)
     coordinator._stored = {"billing_cache": {"fetched_at": fetched.isoformat()}}
 
     assert coordinator._billing_cache_current() is current
+
+
+def test_refresh_schedule_is_stable_and_in_range() -> None:
+    """Test each entry gets a fixed time inside the allowed windows."""
+    schedules = {refresh_schedule(f"entry{i}") for i in range(300)}
+
+    assert refresh_schedule("entry1") == refresh_schedule("entry1")
+    assert {s.hour for s in schedules} == {2, 3, 4}
+    assert {s.minute for s in schedules} == set(range(18, 28))
+    assert all(0 <= s.second < 60 for s in schedules)
+    # Spread out, not bunched on a few slots.
+    assert len(schedules) > 200
 
 
 @pytest.mark.parametrize(

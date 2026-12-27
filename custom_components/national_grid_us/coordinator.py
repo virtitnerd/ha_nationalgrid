@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from homeassistant.const import CONF_USERNAME
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -51,8 +52,31 @@ _DATETIME_LOG_LEN = 16
 # size / request duration).
 _MAX_INTERVAL_LOOKBACK_DAYS = 7
 
-# Minute of each hour the scheduled refresh runs; 00:18 is the daily full one.
-DAILY_REFRESH_MINUTE = 18
+# Each install refreshes at its own fixed time so they don't all hit National
+# Grid at once: hourly between :18 and :27 (readings land by about :17), and the
+# daily full refresh in the 02, 03 or 04 hour.
+_REFRESH_MINUTE_BASE = 18
+_REFRESH_MINUTE_SPREAD = 10
+_DAILY_REFRESH_HOURS = (2, 3, 4)
+
+
+class RefreshSchedule(NamedTuple):
+    """Local time of an entry's refreshes: daily full at hour, hourly at minute."""
+
+    hour: int
+    minute: int
+    second: int
+
+
+def refresh_schedule(entry_id: str) -> RefreshSchedule:
+    """Return the fixed refresh time derived from a config entry ID."""
+    n = int.from_bytes(hashlib.sha256(entry_id.encode()).digest()[:8], "big")
+    hour = _DAILY_REFRESH_HOURS[n % len(_DAILY_REFRESH_HOURS)]
+    n //= len(_DAILY_REFRESH_HOURS)
+    minute = _REFRESH_MINUTE_BASE + n % _REFRESH_MINUTE_SPREAD
+    second = (n // _REFRESH_MINUTE_SPREAD) % 60
+    return RefreshSchedule(hour, minute, second)
+
 
 # Store key of the billing data saved by the last full refresh, and how long
 # to wait before writing it, so several changes collapse into one write.
@@ -163,6 +187,7 @@ class NationalGridDataUpdateCoordinator(
             config=NationalGridConfig(username=username, password=password),
             session=session,
         )
+        self.refresh_schedule = refresh_schedule(config_entry.entry_id)
         self._previous_update_success = True
         self._is_first_refresh = True
         self.import_task: asyncio.Task[None] | None = None
@@ -236,8 +261,12 @@ class NationalGridDataUpdateCoordinator(
         if fetched_at is None:
             return False
         now = dt_util.now()
+        schedule = self.refresh_schedule
         last_slot = now.replace(
-            hour=0, minute=DAILY_REFRESH_MINUTE, second=0, microsecond=0
+            hour=schedule.hour,
+            minute=schedule.minute,
+            second=schedule.second,
+            microsecond=0,
         )
         if now < last_slot:
             last_slot -= timedelta(days=1)
@@ -267,7 +296,7 @@ class NationalGridDataUpdateCoordinator(
         return self._pending_full_refresh
 
     async def async_refresh_full_with_clear(self) -> None:
-        """Full refresh for midnight: fetch all data + import statistics.
+        """Daily full refresh: fetch all data + import statistics.
 
         If the refresh fails, sets a pending flag so the next scheduled
         interval retries a full refresh instead of interval-only.
@@ -349,7 +378,7 @@ class NationalGridDataUpdateCoordinator(
             _LOGGER.info("First refresh - fetching AMI from epoch via primary endpoint")
 
         if self._is_midnight_refresh:
-            _LOGGER.info("Midnight refresh - will force full hourly import")
+            _LOGGER.info("Daily full refresh - will force full hourly import")
 
         # Seed each accumulator dict from previous data to preserve stale data
         # on per-account errors.  Build NationalGridCoordinatorData at the end.

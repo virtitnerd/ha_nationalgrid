@@ -1,9 +1,7 @@
 # pytest-homeassistant pins its own exact Home Assistant version, so CI installs
 # requirements.txt and then this file in separate steps and the test run uses the
 # plugin's Home Assistant. Pinning both in one resolve fails.
-pytest-homeassistant==2026.12.2
+# Keep this at the minimum Home Assistant version in hacs.json (Dependabot ignores it).
+pytest-homeassistant==2026.11.0
 pytest-cov
 py-nationalgrid==0.7.0
-# habluetooth 10 dropped util.recover_adapter, which pytest-homeassistant patches.
-# Remove once pytest-homeassistant supports it.
-habluetooth<10

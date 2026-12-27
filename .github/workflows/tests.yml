@@ -38,6 +38,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install -r requirements_test.txt
+          # Use the dependency versions this Home Assistant release ships with.
+          pip install -r requirements_test.txt -c "$(python -c 'import homeassistant, pathlib; print(pathlib.Path(homeassistant.__file__).parent / "package_constraints.txt")')"
 
       - name: Run tests
         run: python -m pytest tests/ -v --tb=short --cov=custom_components/national_grid_us --cov-report=term-missing --cov-report=xml --cov-fail-under=90

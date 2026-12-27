@@ -621,21 +621,27 @@ class NationalGridDataUpdateCoordinator(
         async def _fetch_billing_data() -> None:
             """Fetch usage, cost and bill data, which do not depend on each other."""
 
-            # A failed fetch returns None and keeps the previous refresh's data.
+            # A failed fetch returns None: keep the previous data and retry.
             async def _usages() -> None:
                 result = await self._fetch_usages(account_id, from_month)
-                if result is not None:
+                if result is None:
+                    self._full_refresh_incomplete = True
+                else:
                     usages[account_id] = result
 
             async def _costs() -> None:
                 # company_code is the region from the billing account.
                 result = await self._fetch_costs(account_id, today, billing_account)
-                if result is not None:
+                if result is None:
+                    self._full_refresh_incomplete = True
+                else:
                     costs[account_id] = result
 
             async def _bills() -> None:
                 result = await self._fetch_bills(account_id)
-                if result is not None:
+                if result is None:
+                    self._full_refresh_incomplete = True
+                else:
                     bills[account_id] = result
 
             await _gather(

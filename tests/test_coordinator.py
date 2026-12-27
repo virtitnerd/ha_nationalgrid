@@ -269,8 +269,8 @@ async def test_fetch_usages_error_graceful(hass: HomeAssistant) -> None:
     )
     coordinator = _make_coordinator(hass, api)
     data = await coordinator._async_update_data()
-    # Usages should be empty list for that account
-    assert data.usages[MOCK_ACCOUNT_ID] == []
+    # Nothing to keep on the first refresh, so the account has no usages
+    assert MOCK_ACCOUNT_ID not in data.usages
 
 
 async def test_fetch_costs_error_graceful(hass: HomeAssistant) -> None:
@@ -281,7 +281,7 @@ async def test_fetch_costs_error_graceful(hass: HomeAssistant) -> None:
     )
     coordinator = _make_coordinator(hass, api)
     data = await coordinator._async_update_data()
-    assert data.costs[MOCK_ACCOUNT_ID] == []
+    assert MOCK_ACCOUNT_ID not in data.costs
 
 
 async def test_fetch_costs_no_region(hass: HomeAssistant) -> None:
@@ -1195,7 +1195,7 @@ async def test_coordinator_get_current_bill_no_bills(hass: HomeAssistant) -> Non
 async def test_coordinator_bills_error_skipped(
     hass: HomeAssistant, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Test bill fetch errors are logged at DEBUG and not re-raised."""
+    """Test bill fetch errors are logged and not re-raised."""
     api = _make_api()
     api.get_bills = AsyncMock(side_effect=CannotConnectError("timeout"))
     coordinator = _make_coordinator(hass, api)
@@ -1221,6 +1221,24 @@ async def test_seed_from_previous_preserves_bills(hass: HomeAssistant) -> None:
     data2 = await coordinator._async_update_data()
 
     assert MOCK_ACCOUNT_ID in data2.bills
+
+
+async def test_seed_from_previous_preserves_usages_and_costs(
+    hass: HomeAssistant,
+) -> None:
+    """Test a failed usage or cost fetch keeps the previous refresh's records."""
+    api = _make_api()
+    coordinator = _make_coordinator(hass, api)
+    coordinator.data = await coordinator._async_update_data()
+
+    api.get_energy_usages = AsyncMock(side_effect=NationalGridError("504"))
+    api.get_energy_usage_costs = AsyncMock(side_effect=NationalGridError("504"))
+    coordinator._is_first_refresh = False
+    coordinator._startup_refresh = False
+    data2 = await coordinator._async_update_data()
+
+    assert data2.usages[MOCK_ACCOUNT_ID] == _mock_usages()
+    assert data2.costs[MOCK_ACCOUNT_ID] == _mock_costs()
 
 
 # ---------------------------------------------------------------------------
@@ -1662,6 +1680,31 @@ async def test_full_refresh_saves_billing_cache(
     assert dt_util.parse_datetime(cache["fetched_at"]) is not None
     assert cache["usages"] == {MOCK_ACCOUNT_ID: _mock_usages()}
     assert cache["bills"] == {MOCK_ACCOUNT_ID: _mock_bills()}
+
+
+@patch("custom_components.national_grid_us.coordinator.Store")
+async def test_failed_usage_fetch_saves_cached_usages(
+    mock_store_cls, hass: HomeAssistant
+) -> None:
+    """Test a full refresh after a restart keeps cached usages when the fetch fails."""
+    store = _store_with(
+        {
+            "initial_import_done": True,
+            "billing_cache": _billing_cache(dt_util.utcnow()),
+        }
+    )
+    mock_store_cls.return_value = store
+    api = _make_api()
+    coordinator = _make_coordinator(hass, api)
+    await coordinator._async_setup()
+    coordinator.data = await coordinator._async_update_data()
+
+    api.get_energy_usages = AsyncMock(side_effect=NationalGridError("504"))
+    data = await coordinator._async_update_data()
+
+    assert data.usages[MOCK_ACCOUNT_ID] == _mock_usages()
+    saved = store.async_delay_save.call_args.args[0]()
+    assert saved["billing_cache"]["usages"] == {MOCK_ACCOUNT_ID: _mock_usages()}
 
 
 @patch("custom_components.national_grid_us.coordinator.Store")

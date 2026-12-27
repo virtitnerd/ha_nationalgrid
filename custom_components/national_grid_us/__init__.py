@@ -32,7 +32,6 @@ from sqlalchemy import text as sa_text
 
 from .const import _LOGGER, DOMAIN
 from .coordinator import (
-    DAILY_REFRESH_MINUTE,
     NationalGridDataUpdateCoordinator,
     auth_store,
 )
@@ -284,17 +283,21 @@ async def async_setup_entry(
             f"{DOMAIN} catch-up refresh",
         )
 
-    # Schedule updates at the 18th minute of every hour
-    # - At 00:18 (midnight): Full refresh to sync with new Hourly data
-    # - All other hours: Interval-only refresh (just interval reads)
-    # - If a full refresh failed, retry it at the next interval
+    # Hourly at this entry's minute: the full refresh once a day at its hour,
+    # interval reads otherwise, and a retry of a failed full refresh.
+    schedule = coordinator.refresh_schedule
+    _LOGGER.debug(
+        "Refreshing hourly at :%02d:%02d, full refresh at %02d:%02d",
+        schedule.minute,
+        schedule.second,
+        schedule.hour,
+        schedule.minute,
+    )
+
     def _scheduled_refresh(now: datetime) -> None:
         """Refresh data at scheduled time."""
-        if now.hour == 0:
-            _LOGGER.info(
-                "Midnight refresh triggered at %s",
-                now,
-            )
+        if now.hour == schedule.hour:
+            _LOGGER.info("Daily full refresh triggered at %s", now)
             hass.add_job(coordinator.async_refresh_full_with_clear)
         elif coordinator.pending_full_refresh:
             _LOGGER.info("Retrying failed full refresh at %s", now)
@@ -309,8 +312,8 @@ async def async_setup_entry(
     cancel_scheduled = async_track_time_change(
         hass,
         _scheduled_refresh,
-        minute=DAILY_REFRESH_MINUTE,
-        second=0,
+        minute=schedule.minute,
+        second=schedule.second,
     )
     entry.async_on_unload(cancel_scheduled)
 

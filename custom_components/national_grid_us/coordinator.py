@@ -59,8 +59,8 @@ _MAX_INTERVAL_LOOKBACK_DAYS = 7
 _DEFAULT_AMI_LOOKBACK_DAYS = 7
 _MAX_AMI_LOOKBACK_DAYS = 45
 
-# Maximum hourly retries after a failed or incomplete midnight full refresh
-# before waiting for the next midnight cycle (avoids retrying every hour all
+# Maximum hourly retries after a failed or incomplete daily full refresh
+# before waiting for the next daily refresh (avoids retrying every hour all
 # day for a newly installed meter that genuinely has no AMI data yet).
 _MAX_FULL_REFRESH_RETRIES = 6
 
@@ -207,7 +207,7 @@ class NationalGridDataUpdateCoordinator(
         self._is_midnight_refresh = False  # When True, force full hourly import
         self._pending_full_refresh = False  # Retry flag for failed full refreshes
         self._full_refresh_incomplete = False  # Set when a full refresh misses data
-        self._full_refresh_retries = 0  # Consecutive hourly retries since midnight
+        self._full_refresh_retries = 0  # Hourly retries since the daily refresh
         self._store: Store | None = None  # Initialised in _async_setup()
         self._stored: dict[str, Any] = {}  # Mirror of what the store holds
         self._auth_store: Store | None = None  # Initialised in _async_setup()
@@ -621,21 +621,27 @@ class NationalGridDataUpdateCoordinator(
         async def _fetch_billing_data() -> None:
             """Fetch usage, cost and bill data, which do not depend on each other."""
 
-            # A failed fetch returns None and keeps the previous refresh's data.
+            # A failed fetch returns None: keep the previous data and retry.
             async def _usages() -> None:
                 result = await self._fetch_usages(account_id, from_month)
-                if result is not None:
+                if result is None:
+                    self._full_refresh_incomplete = True
+                else:
                     usages[account_id] = result
 
             async def _costs() -> None:
                 # company_code is the region from the billing account.
                 result = await self._fetch_costs(account_id, today, billing_account)
-                if result is not None:
+                if result is None:
+                    self._full_refresh_incomplete = True
+                else:
                     costs[account_id] = result
 
             async def _bills() -> None:
                 result = await self._fetch_bills(account_id)
-                if result is not None:
+                if result is None:
+                    self._full_refresh_incomplete = True
+                else:
                     bills[account_id] = result
 
             await _gather(
@@ -1016,7 +1022,7 @@ class NationalGridDataUpdateCoordinator(
         if ami_last_hour is None:
             return default_from
 
-        ami_last_date = ami_last_hour.astimezone().date()
+        ami_last_date = dt_util.as_local(ami_last_hour).date()
         max_lookback = today - timedelta(days=_MAX_AMI_LOOKBACK_DAYS)
         return min(default_from, max(ami_last_date, max_lookback))
 

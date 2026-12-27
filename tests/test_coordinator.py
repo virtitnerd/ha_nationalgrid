@@ -793,6 +793,24 @@ async def test_async_refresh_full_with_clear_sets_pending_on_account_error(
     assert coordinator.pending_full_refresh is True
 
 
+@pytest.mark.parametrize(
+    "method", ["get_energy_usages", "get_energy_usage_costs", "get_bills"]
+)
+async def test_async_refresh_full_with_clear_sets_pending_on_billing_error(
+    hass: HomeAssistant, method: str
+) -> None:
+    """Test a failed usage, cost or bills fetch retries the full refresh."""
+    api = _make_api()
+    setattr(api, method, AsyncMock(side_effect=NationalGridError("504 timeout")))
+    coordinator = _make_coordinator(hass, api)
+    coordinator._is_first_refresh = False
+
+    await coordinator.async_refresh_full_with_clear()
+
+    assert coordinator.last_update_success is True
+    assert coordinator.pending_full_refresh is True
+
+
 @patch("custom_components.national_grid_us.coordinator.Store")
 async def test_async_refresh_full_with_clear_recovers_after_ami_failure(
     mock_store_cls: MagicMock, hass: HomeAssistant
@@ -1834,10 +1852,10 @@ async def test_full_refresh_saves_billing_cache(
 
 
 @patch("custom_components.national_grid_us.coordinator.Store")
-async def test_failed_usage_fetch_saves_cached_usages(
+async def test_failed_usage_fetch_keeps_cached_usages(
     mock_store_cls, hass: HomeAssistant
 ) -> None:
-    """Test a full refresh after a restart keeps cached usages when the fetch fails."""
+    """Test a failed usage fetch after a restart keeps the cached usages."""
     store = _store_with(
         {
             "initial_import_done": True,
@@ -1854,8 +1872,11 @@ async def test_failed_usage_fetch_saves_cached_usages(
     data = await coordinator._async_update_data()
 
     assert data.usages[MOCK_ACCOUNT_ID] == _mock_usages()
-    saved = store.async_delay_save.call_args.args[0]()
-    assert saved["billing_cache"]["usages"] == {MOCK_ACCOUNT_ID: _mock_usages()}
+    # The incomplete refresh leaves the saved cache as it was.
+    assert coordinator._full_refresh_incomplete is True
+    store.async_delay_save.assert_not_called()
+    cache = coordinator._stored["billing_cache"]
+    assert cache["usages"] == {MOCK_ACCOUNT_ID: _mock_usages()}
 
 
 @patch("custom_components.national_grid_us.coordinator.Store")
